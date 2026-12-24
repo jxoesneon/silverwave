@@ -5,11 +5,10 @@
 use silverwave_cli::cli::{
     DaemonArgs, EvalArgs, GlobalOptions, OscBridgeArgs, OscRecvAction, RecoveryMode, RenderArgs,
     ReplArgs, SilverWaveExitCode, Subcommand, await_daemon_ready, cli_json_escape,
-    collect_sampler_tree, collect_sampler_wav_files, count_sampler_tree, daemon_command_reply,
-    daemon_tcp_command, execute_cli_subcommand, handle_daemon_connection, json_u64_field_after,
-    osc_receive_failed_report, osc_recv_action, parse_json_string_after_quote, render_mini_audio,
-    repl_eval_summary, repl_process_line, run_daemon_background_with_exe, run_osc_loop_with_writer,
-    run_repl_loop, write_daemon_pid_file,
+    collect_sampler_wav_files, daemon_command_reply, daemon_tcp_command, execute_cli_subcommand,
+    handle_daemon_connection, json_u64_field_after, osc_receive_failed_report, osc_recv_action,
+    parse_json_string_after_quote, render_mini_audio, repl_eval_summary, repl_process_line,
+    run_daemon_background_with_exe, run_osc_loop_with_writer, run_repl_loop, write_daemon_pid_file,
 };
 use silverwave_mcp::McpCliArgs;
 use std::io::{BufRead, BufReader, Write};
@@ -554,9 +553,9 @@ fn sampler_tree_recursion_into_denied_subdir_is_error() {
     // recursion error propagates out of every walk.
     let mut wav_out: Vec<PathBuf> = Vec::new();
     assert!(collect_sampler_wav_files(&root, &mut wav_out).is_err());
-    assert!(count_sampler_tree(&root).is_err());
+    assert!(silverwave_cli::cli::count_sampler_tree(&root).is_err());
     let mut entries = Vec::new();
-    assert!(collect_sampler_tree(&root, &root, &mut entries, false).is_err());
+    assert!(silverwave_cli::cli::collect_sampler_tree(&root, &root, &mut entries, false).is_err());
     restore_read(&root.join("sub"), &who);
     let _ = std::fs::remove_dir_all(&root);
 }

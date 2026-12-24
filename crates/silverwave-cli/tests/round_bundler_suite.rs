@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use silverwave_cli::bundler::{execute_plugin_bundler, find_plugin_artifact, workspace_root};
+use silverwave_cli::bundler::execute_plugin_bundler;
+#[cfg(windows)]
+use silverwave_cli::bundler::{find_plugin_artifact, workspace_root};
 use silverwave_cli::{PluginBundlerArgs, SilverWaveExitCode};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());

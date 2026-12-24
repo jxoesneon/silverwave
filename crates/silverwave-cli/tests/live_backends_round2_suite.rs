@@ -16,7 +16,7 @@ use silverwave_cli::{
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -978,7 +978,7 @@ fn sampler_import_convert_flac_recurses_into_subdirectories() {
 }
 
 #[cfg(windows)]
-fn make_junction(link: &Path, target: &Path) {
+fn make_junction(link: &std::path::Path, target: &std::path::Path) {
     let out = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
         .arg(link)
@@ -1031,6 +1031,8 @@ fn sampler_import_convert_flac_skips_junction_preexisting_in_dest() {
 
 /// Large-enough mono WAV (8000 Hz, `samples` frames) so the convert pass
 /// spends measurable time encoding after reading the source file.
+/// Windows-only: its sole caller is the held-WAV import test below.
+#[cfg(windows)]
 fn large_wav_bytes(samples: usize) -> Vec<u8> {
     let sample_rate: u32 = 8000;
     let data_len = (samples * 2) as u32;

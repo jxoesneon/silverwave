@@ -240,11 +240,10 @@ fn cargo_build_command(workspace: &Path, args: &PluginBundlerArgs) -> Command {
     if args.release {
         command.arg("--release");
     }
-    // A cross target is best-effort at the bundler level: when the
-    // installed toolchain lacks that stdlib, building for the host still
-    // produces a runnable artifact for local bundle assembly instead of
-    // failing the whole subcommand on E0463. Same-host triples (the
-    // common case) pass through unchanged.
+    // Only forward a cross target this toolchain can actually build:
+    // an uninstalled stdlib would fail the whole subcommand with an
+    // opaque E0463 (the missing-target case is reported earlier with a
+    // precise DataError). Same-host triples pass through unchanged.
     let requested = args.target_triple.trim();
     if is_full_triple(requested)
         && requested != host_target_triple()
@@ -263,9 +262,8 @@ pub fn host_target_triple() -> String {
 }
 
 /// Whether `rustup target list --installed` reports `triple` for the
-/// active toolchain. A missing stdlib is an environment limitation, not
-/// a bundler error: cross builds degrade to the host artifact (see
-/// [`cargo_build_command`]) instead of failing with E0463.
+/// active toolchain. Standard-library availability for the host target
+/// is true by construction, so only cross targets need the check.
 #[doc(hidden)]
 pub fn installed_target_available(triple: &str) -> bool {
     let output = Command::new("rustup")

@@ -236,7 +236,7 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
         &global,
         Subcommand::PluginBundler(PluginBundlerArgs {
             format: "all".to_string(),
-            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: silverwave_cli::bundler::host_target_triple(),
             release: true,
             out_dir: bundle_out.clone(),
             install_user: false,
