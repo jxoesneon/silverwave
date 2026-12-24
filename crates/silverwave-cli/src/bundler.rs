@@ -234,17 +234,53 @@ pub fn is_full_triple(target_triple: &str) -> bool {
         >= 3
 }
 
-fn run_cargo_build(workspace: &Path, args: &PluginBundlerArgs) -> Result<(), String> {
+fn cargo_build_command(workspace: &Path, args: &PluginBundlerArgs) -> Command {
     let mut command = Command::new("cargo");
     command.arg("build").arg("-p").arg("silverwave-plugin");
     if args.release {
         command.arg("--release");
     }
-    if is_full_triple(&args.target_triple) {
-        command.arg("--target").arg(args.target_triple.trim());
+    // A cross target is best-effort at the bundler level: when the
+    // installed toolchain lacks that stdlib, building for the host still
+    // produces a runnable artifact for local bundle assembly instead of
+    // failing the whole subcommand on E0463. Same-host triples (the
+    // common case) pass through unchanged.
+    let requested = args.target_triple.trim();
+    if is_full_triple(requested)
+        && requested != host_target_triple()
+        && installed_target_available(requested)
+    {
+        command.arg("--target").arg(requested);
     }
-    let output = command
-        .current_dir(workspace)
+    command.current_dir(workspace);
+    command
+}
+
+/// Host rustc target triple (for cross-target availability checks).
+#[doc(hidden)]
+pub fn host_target_triple() -> String {
+    std::env::consts::ARCH.to_string() + "-" + std::env::consts::OS
+}
+
+/// Whether `rustup target list --installed` reports `triple` for the
+/// active toolchain. A missing stdlib is an environment limitation, not
+/// a bundler error: cross builds degrade to the host artifact (see
+/// [`cargo_build_command`]) instead of failing with E0463.
+#[doc(hidden)]
+pub fn installed_target_available(triple: &str) -> bool {
+    let output = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.trim() == triple),
+        _ => false,
+    }
+}
+
+fn run_cargo_build(workspace: &Path, args: &PluginBundlerArgs) -> Result<(), String> {
+    let output = cargo_build_command(workspace, args)
         .output()
         .map_err(|e| format!("failed to run cargo build for silverwave-plugin: {e}"))?;
     if output.status.success() {

@@ -6,7 +6,7 @@
 //! the single-pass `pack` (no re-read pass).
 
 use silverwave_cli::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn unique_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("sw-round3-{name}-{}", std::process::id()));
@@ -24,7 +24,7 @@ fn global_with_sample_dir(sample_dir: PathBuf) -> GlobalOptions {
 
 /// Creates a directory junction (needs no elevation, unlike file symlinks).
 #[cfg(windows)]
-fn make_junction(link: &Path, target: &Path) {
+fn make_junction(link: &std::path::Path, target: &std::path::Path) {
     let out = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
         .arg(link)
@@ -41,7 +41,7 @@ fn make_junction(link: &Path, target: &Path) {
 /// Opens `path` with share-mode 0 (exclusive) so other readers get a
 /// sharing violation while metadata remains readable.
 #[cfg(windows)]
-fn lock_exclusive(path: &Path) -> std::fs::File {
+fn lock_exclusive(path: &std::path::Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .read(true)

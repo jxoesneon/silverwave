@@ -342,10 +342,7 @@ impl Value {
                 {
                     return Value::Int(v);
                 }
-                match (self.as_f64(), other.as_f64()) {
-                    (Some(x), Some(y)) => Value::Float(x.powf(y)),
-                    _ => self.clone(),
-                }
+                Value::Float((*a as f64).powf(*b as f64))
             }
             _ => match (self.as_f64(), other.as_f64()) {
                 (Some(a), Some(b)) => Value::Float(a.powf(b)),
