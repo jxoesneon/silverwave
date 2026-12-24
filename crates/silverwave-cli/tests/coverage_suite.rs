@@ -1001,7 +1001,7 @@ fn plugin_bundler_format_selection_and_mcp_http_unavailable() {
             &global,
             Subcommand::PluginBundler(PluginBundlerArgs {
                 format: format.to_string(),
-                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_triple: silverwave_cli::bundler::host_target_triple(),
                 release: true,
                 out_dir,
                 install_user: false,

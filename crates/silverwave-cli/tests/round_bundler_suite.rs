@@ -251,6 +251,8 @@ fn bundler_signing_never_fake_succeeds() {
 /// workspace target dir (the search paths are `target/<profile>/...`
 /// relative to the workspace root and do not honor CARGO_TARGET_DIR).
 /// Copy-stage tests skip gracefully when no artifact was ever built.
+/// Windows-only: its callers are the Windows copy/signing tests below.
+#[cfg(windows)]
 fn workspace_artifact_present() -> bool {
     let deps = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/deps");
     let Ok(read) = std::fs::read_dir(&deps) else {
