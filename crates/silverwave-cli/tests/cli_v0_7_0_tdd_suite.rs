@@ -19,7 +19,7 @@ use silverwave_cli::{
     ReleaseGateViolation, ReleaseVerificationGateReport, RenderArgs, ReplArgs,
     RtAudioSafetyInterlock, SamplerSubcommand, SilverWaveExitCode, SilverWavePackagingVerifier,
     Subcommand, SupervisorAction, TargetOs, VST3_SNAPSHOT_UID_HEX, WIX_UPGRADE_CODE_GUID,
-    execute_cli_subcommand, version,
+    execute_cli_subcommand, run_repl_loop, version,
 };
 use silverwave_mcp::McpCliArgs;
 use std::net::SocketAddr;
@@ -40,27 +40,36 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
         no_recovery_hook: false,
     };
 
-    // 1. repl
-    let r_rep: CliExecutionReport = execute_cli_subcommand(
-        &global,
-        Subcommand::Repl(ReplArgs {
-            file: None,
-            sample_rate: 48_000,
-            buffer_size: 128,
-            cps: 0.5,
-            headless_repl: true,
-            recovery_mode: RecoveryMode::ResumeLastGood,
-        }),
+    // 1. repl (live loop driven over an in-memory reader; `quit` ends it)
+    let repl_args = ReplArgs {
+        file: None,
+        sample_rate: 48_000,
+        buffer_size: 128,
+        cps: 0.5,
+        headless_repl: true,
+        recovery_mode: RecoveryMode::ResumeLastGood,
+    };
+    let mut repl_writer: Vec<u8> = Vec::new();
+    let r_rep: CliExecutionReport = run_repl_loop(
+        &repl_args,
+        &mut std::io::Cursor::new(b"hush\nquit\n".as_slice()),
+        &mut repl_writer,
     );
     assert_eq!(r_rep.exit_code, SilverWaveExitCode::Success);
+    assert!(String::from_utf8_lossy(&repl_writer).contains("hushed"));
 
-    // 2. daemon
+    // 2. daemon (status probe against a missing pid file -> unavailable)
+    let missing_pid = std::env::temp_dir().join("sw-no-such.pid");
+    let _ = std::fs::remove_file(&missing_pid);
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port: SocketAddr = probe.local_addr().unwrap();
+    drop(probe);
     let r_dae = execute_cli_subcommand(
         &global,
         Subcommand::Daemon(DaemonArgs {
             socket: PathBuf::from("/tmp/sw.sock"),
-            listen_tcp: None,
-            pid_file: PathBuf::from("/tmp/sw.pid"),
+            listen_tcp: Some(closed_port),
+            pid_file: missing_pid,
             foreground: true,
             realtime_priority: 85,
             lock_memory: true,
@@ -69,20 +78,26 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
             status: true,
         }),
     );
-    assert_eq!(r_dae.exit_code, SilverWaveExitCode::Success);
+    assert_eq!(r_dae.exit_code, SilverWaveExitCode::ServiceUnavailable);
 
-    // 3. lsp
+    // 3. lsp (non-stdio transport is not configured -> unavailable; the
+    // live stdio loop is exercised via the binary in the live-backends suite)
     let r_lsp = execute_cli_subcommand(
         &global,
         Subcommand::Lsp(LspArgs {
-            stdio: true,
-            socket_port: None,
+            stdio: false,
+            socket_port: Some(9255),
             pipe: None,
             daemon_socket: None,
             client_process_id: Some(1234),
         }),
     );
-    assert_eq!(r_lsp.exit_code, SilverWaveExitCode::Success);
+    assert_eq!(r_lsp.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(
+        r_lsp
+            .stderr_text
+            .contains("socket transport not configured")
+    );
 
     // 4. eval (success + syntax error 1)
     let r_eval_ok = execute_cli_subcommand(
@@ -118,11 +133,16 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
     assert_eq!(r_eval_err.exit_code, SilverWaveExitCode::EvalError);
 
     // 5. render (success + mutual exclusion usage error 64)
+    let tmp = std::env::temp_dir().join("silverwave_cli_test");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let input = tmp.join("set.swave");
+    std::fs::write(&input, "bd sd hh cp").unwrap();
+    let out = tmp.join("out.wav");
     let r_ren_ok = execute_cli_subcommand(
         &global,
         Subcommand::Render(RenderArgs {
-            input: PathBuf::from("set.swave"),
-            output: PathBuf::from("out.wav"),
+            input: input.clone(),
+            output: out.clone(),
             format: "wav".to_string(),
             cycles: Some(8.0),
             duration_secs: None,
@@ -136,12 +156,13 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
         }),
     );
     assert_eq!(r_ren_ok.exit_code, SilverWaveExitCode::Success);
+    assert!(out.exists());
 
     let r_ren_err = execute_cli_subcommand(
         &global,
         Subcommand::Render(RenderArgs {
-            input: PathBuf::from("set.swave"),
-            output: PathBuf::from("out.wav"),
+            input,
+            output: out,
             format: "wav".to_string(),
             cycles: Some(8.0),
             duration_secs: Some(10.0),
@@ -156,51 +177,78 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
     );
     assert_eq!(r_ren_err.exit_code, SilverWaveExitCode::UsageError);
 
-    // 6. osc
+    // 6. osc (bind conflict -> unavailable; the live packet loop is
+    // exercised in the live-backends suite)
+    let held_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let osc_listen: SocketAddr = held_udp.local_addr().unwrap();
     let r_osc = execute_cli_subcommand(
         &global,
         Subcommand::OscBridge(OscBridgeArgs {
-            listen: SocketAddr::from(([127, 0, 0, 1], 57121)),
+            listen: osc_listen,
             targets: vec![SocketAddr::from(([127, 0, 0, 1], 57120))],
             dialect: "superdirt".to_string(),
             latency_secs: 0.05,
             clock_broadcast_hz: 20,
         }),
     );
-    assert_eq!(r_osc.exit_code, SilverWaveExitCode::Success);
+    assert_eq!(r_osc.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(r_osc.stderr_text.contains("failed to bind"));
+    drop(held_udp);
 
-    // 7. sampler (verify ok + corrupt 65)
+    // 7. sampler (verify a real indexed manifest; corrupt manifest -> 65)
+    let smp_root = std::env::temp_dir().join(format!("sw-smp-v07-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&smp_root);
+    std::fs::create_dir_all(&smp_root).unwrap();
+    std::fs::write(smp_root.join("kick.wav"), b"kick").unwrap();
+    let manifest_path = smp_root.join("samples.lock.json");
+    let indexed = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: smp_root.clone(),
+            output: manifest_path.clone(),
+        }),
+    );
+    assert_eq!(indexed.exit_code, SilverWaveExitCode::Success);
     let r_smp_ok = execute_cli_subcommand(
         &global,
         Subcommand::Sampler(SamplerSubcommand::Verify {
-            manifest: PathBuf::from("samples.lock.json"),
-            strict_licenses: true,
+            manifest: manifest_path.clone(),
+            strict_licenses: false,
         }),
     );
     assert_eq!(r_smp_ok.exit_code, SilverWaveExitCode::Success);
+    let corrupt_path = smp_root.join("corrupt.lock.json");
+    std::fs::write(&corrupt_path, b"not json at all").unwrap();
     let r_smp_err = execute_cli_subcommand(
         &global,
         Subcommand::Sampler(SamplerSubcommand::Verify {
-            manifest: PathBuf::from("corrupt_samples.lock.json"),
+            manifest: corrupt_path,
             strict_licenses: true,
         }),
     );
     assert_eq!(r_smp_err.exit_code, SilverWaveExitCode::DataError);
+    let _ = std::fs::remove_dir_all(&smp_root);
 
-    // 8. plugin-bundler
+    // 8. plugin-bundler creates the real bundle directory structure
+    let bundle_out = std::env::temp_dir().join(format!("sw-bundle-v07-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bundle_out);
     let r_pb = execute_cli_subcommand(
         &global,
         Subcommand::PluginBundler(PluginBundlerArgs {
             format: "all".to_string(),
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             release: true,
-            out_dir: PathBuf::from("target/bundled-plugins"),
+            out_dir: bundle_out.clone(),
             install_user: false,
             sign_identity: None,
             validate: true,
         }),
     );
-    assert_eq!(r_pb.exit_code, SilverWaveExitCode::Success);
+    assert_eq!(r_pb.exit_code, SilverWaveExitCode::Success, "{r_pb:?}");
+    assert!(bundle_out.join("SilverWave.vst3").is_dir());
+    assert!(bundle_out.join("SilverWave.clap").is_dir());
+    assert!(bundle_out.join("bundle-manifest.json").is_file());
+    let _ = std::fs::remove_dir_all(&bundle_out);
 
     // 9. doctor (healthy + strict config error 78)
     let r_doc_ok = execute_cli_subcommand(
@@ -243,9 +291,33 @@ fn test_all_11_cli_subcommands_exit_codes_and_6_shell_completions() {
         assert_eq!(r_cmp.exit_code, SilverWaveExitCode::Success);
     }
 
-    // 11. mcp
-    let r_mcp = execute_cli_subcommand(&global, Subcommand::Mcp(McpCliArgs::default()));
-    assert_eq!(r_mcp.exit_code, SilverWaveExitCode::Success);
+    // 11. mcp: real stdio loop, exercised through the compiled binary with
+    // a piped initialize request (in-process execution would read the test
+    // harness stdin instead).
+    let _ = McpCliArgs::default();
+    {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_silverwave-cli"))
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {:?}", out.stderr);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("protocolVersion"),
+            "stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
 
 #[test]

@@ -8,7 +8,9 @@ use silverwave_gui::{
     ByteSpan, EvalOutcome, ReplCommand, ReplEngine, ReplError, ShareCodec, SilverWaveShareCodec,
     SliderPatch, WidgetId,
 };
-use silverwave_viz::{AudioExportFormat, DrawCmd, HydraUniformFrame};
+use silverwave_viz::{
+    AudioExportFormat, DrawCmd, HydraUniformFrame, SilverWaveHydraBridge, VisualBridge, VizKind,
+};
 use std::collections::BTreeMap;
 
 /// Highlight entry projected into UTF-16 CodeMirror 6 offsets (`05-SPEC` §2.4).
@@ -149,9 +151,23 @@ impl SilverwaveWasmHandle {
     }
 
     /// Steps the 60 FPS animation frame (`tickFrame(nowMs)`).
+    ///
+    /// The cycle clock advances only while playing (halted engines freeze
+    /// their cycle). Inline anchors render their real compiled-pattern
+    /// frames via the GUI engine; the global layer renders a pianoroll of
+    /// every compiled note pattern when any exist. Hydra uniforms are
+    /// computed by the viz bridge with the true active-hap count at the
+    /// current cycle (FFT/RMS stay zero: this handle owns no audio tap).
     pub fn tick_frame(&mut self, now_ms: f64) -> FrameUpdate {
-        let now_sec = (now_ms * 0.001).max(0.0);
-        self.engine.state.cycle = now_sec * self.engine.state.cps;
+        let now_sec = if now_ms.is_finite() {
+            (now_ms * 0.001).max(0.0)
+        } else {
+            0.0
+        };
+        if self.engine.state.playing {
+            self.engine.state.cycle = now_sec * self.engine.state.cps;
+        }
+        let cycle = self.engine.state.cycle;
         let highlights = self
             .engine
             .state
@@ -172,23 +188,37 @@ impl SilverwaveWasmHandle {
             .map(|a| WasmInlineVizEntry {
                 anchor_line: a.anchor_line,
                 viz_id: a.id,
-                commands: Vec::new(),
+                commands: self.engine.render_anchor_frame(a, cycle),
             })
             .collect();
+        let global_viz = if self
+            .engine
+            .viz_haps_in_arc(cycle - 8.0, cycle + 8.0)
+            .is_empty()
+        {
+            Vec::new()
+        } else {
+            self.engine.render_global_frame(VizKind::Pianoroll, cycle)
+        };
+        let active_hap_count = self
+            .engine
+            .query_compiled_minis(cycle, cycle + 1.0)
+            .iter()
+            .filter(|h| h.start_cycle <= cycle && cycle < h.end_cycle)
+            .count() as u32;
+        let hydra_uniforms = Some(SilverWaveHydraBridge::new().compute_uniform_frame(
+            now_sec as f32,
+            cycle as f32,
+            self.engine.state.cps as f32,
+            active_hap_count,
+            &[],
+            &[],
+        ));
         FrameUpdate {
             highlights,
-            global_viz: Vec::new(),
+            global_viz,
             inline_viz,
-            hydra_uniforms: Some(HydraUniformFrame {
-                time_sec: now_sec as f32,
-                cycle: self.engine.state.cycle as f32,
-                cps: self.engine.state.cps as f32,
-                active_hap_count: self.engine.state.active_highlights.len() as u32,
-                fft_bins: [0.0; 4],
-                rms_level: 0.0,
-                peak_level: 0.0,
-                _padding: [0.0; 2],
-            }),
+            hydra_uniforms,
         }
     }
 
@@ -203,10 +233,21 @@ impl SilverwaveWasmHandle {
     }
 
     /// Exports deterministic WAV or FLAC bytes (`EXP-01`).
+    ///
+    /// Unknown format strings are an explicit `ExportError`, not a silent
+    /// WAV fallback masquerading under the requested name.
     pub fn export_audio(&mut self, format: &str, cycles: f64) -> Result<Vec<u8>, ReplError> {
-        let fmt = match format.to_ascii_lowercase().as_str() {
+        let normalized = format.trim().to_ascii_lowercase();
+        let fmt = match normalized.as_str() {
             "flac" => AudioExportFormat::Flac24,
-            _ => AudioExportFormat::WavPcm16,
+            "wav" | "wave" => AudioExportFormat::WavPcm16,
+            other => {
+                return Err(ReplError::ExportError {
+                    message: format!(
+                        "unsupported export format `{other}`: expected \"wav\" or \"flac\""
+                    ),
+                });
+            }
         };
         let bytes = self
             .engine

@@ -74,6 +74,18 @@ pub enum Waveform {
     Crackle = 8,
 }
 
+/// FM modulator-envelope curve (`fmenv` `"lin"`/`"exp"` — superdough
+/// `applyFM` `fmEnvelopeType`). `Linear` is the neutral default here: the
+/// pre-existing engine passed a constant `fm_env_val`, so defaulting to
+/// `Linear` (with the ADSR defaults below) preserves that sound exactly.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FmEnvCurve {
+    #[default]
+    Linear = 0,
+    Exp = 1,
+}
+
 /// Per-operator parameters in the 8-operator FM matrix (`Section 4.3`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -82,6 +94,21 @@ pub struct FmOpParams {
     pub level: f32,
     pub feedback: f32,
     pub waveform: Waveform,
+    /// Per-operator envelope attack (seconds, `fmattack2..8`). Default `0.0`
+    /// (instant) preserves the historical constant-envelope FM sound.
+    pub attack: f32,
+    /// Per-operator envelope decay (seconds, `fmdecay2..8`); `0.0` = none.
+    pub decay: f32,
+    /// Per-operator envelope sustain level (`fmsustain2..8`); `1.0` = none.
+    pub sustain: f32,
+    /// Per-operator envelope release (seconds, `fmrelease2..8`), applied
+    /// after the voice note-off frame.
+    pub release: f32,
+    /// Numeric envelope amount multiplier (`fmenv2..8` with a number, or the
+    /// historical global `fmenv` on op 1); `1.0` is neutral.
+    pub env_amount: f32,
+    /// Envelope curve selector (string `fmenv2..8` `"lin"`/`"exp"`).
+    pub env_curve: FmEnvCurve,
 }
 
 impl Default for FmOpParams {
@@ -91,7 +118,107 @@ impl Default for FmOpParams {
             level: 0.0,
             feedback: 0.0,
             waveform: Waveform::Sine,
+            attack: 0.0,
+            decay: 0.0,
+            sustain: 1.0,
+            release: 0.05,
+            env_amount: 1.0,
+            env_curve: FmEnvCurve::Linear,
         }
+    }
+}
+
+/// Wavetable phase-warp mode (`warpmode` — superdough `wavetable.mjs`
+/// `Warpmode` table, codes `0..=21`). The engine implements the cheap
+/// phase-transform modes directly (see `synths::warp_phase`); the remaining
+/// modes decode/store but degrade to the `Asym` transform (documented in
+/// `synths.rs`), so the warp amount still audibly responds.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum WarpMode {
+    #[default]
+    None = 0,
+    Asym = 1,
+    Mirror = 2,
+    BendP = 3,
+    BendM = 4,
+    BendMp = 5,
+    Sync = 6,
+    Quant = 7,
+    Fold = 8,
+    Pwm = 9,
+    Orbit = 10,
+    Spin = 11,
+    Chaos = 12,
+    Primes = 13,
+    Binary = 14,
+    Brownian = 15,
+    Reciprocal = 16,
+    Wormhole = 17,
+    Logistic = 18,
+    Sigmoid = 19,
+    Fractal = 20,
+    Flip = 21,
+}
+
+impl WarpMode {
+    /// Parses a `warpmode` string (`"none"`, `"asym"`, `"bendp"`, `"spin"`,
+    /// `"logistic"`, …; case-insensitive, superdough `Warpmode[name]` lookup).
+    pub fn from_str_alias(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "asym" => Self::Asym,
+            "mirror" => Self::Mirror,
+            "bendp" => Self::BendP,
+            "bendm" => Self::BendM,
+            "bendmp" => Self::BendMp,
+            "sync" => Self::Sync,
+            "quant" => Self::Quant,
+            "fold" => Self::Fold,
+            "pwm" => Self::Pwm,
+            "orbit" => Self::Orbit,
+            "spin" => Self::Spin,
+            "chaos" => Self::Chaos,
+            "primes" => Self::Primes,
+            "binary" => Self::Binary,
+            "brownian" => Self::Brownian,
+            "reciprocal" => Self::Reciprocal,
+            "wormhole" => Self::Wormhole,
+            "logistic" => Self::Logistic,
+            "sigmoid" => Self::Sigmoid,
+            "fractal" => Self::Fractal,
+            "flip" => Self::Flip,
+            _ => return None,
+        })
+    }
+
+    /// Maps a numeric `warpmode` code (`0..=21`, superdough `Warpmode` values).
+    pub fn from_code(code: i64) -> Option<Self> {
+        Some(match code {
+            0 => Self::None,
+            1 => Self::Asym,
+            2 => Self::Mirror,
+            3 => Self::BendP,
+            4 => Self::BendM,
+            5 => Self::BendMp,
+            6 => Self::Sync,
+            7 => Self::Quant,
+            8 => Self::Fold,
+            9 => Self::Pwm,
+            10 => Self::Orbit,
+            11 => Self::Spin,
+            12 => Self::Chaos,
+            13 => Self::Primes,
+            14 => Self::Binary,
+            15 => Self::Brownian,
+            16 => Self::Reciprocal,
+            17 => Self::Wormhole,
+            18 => Self::Logistic,
+            19 => Self::Sigmoid,
+            20 => Self::Fractal,
+            21 => Self::Flip,
+            _ => return None,
+        })
     }
 }
 
@@ -445,9 +572,60 @@ pub struct TriggerEvent {
     pub fmattack: f32,
     pub fmdecay: f32,
     pub fmsustain: f32,
+    pub fmrelease: f32,
     pub fmenv: f32,
+    /// String `fmenv`/`fme` curve (`"lin"`/`"exp"`); decoded `fm*1` ADSR keys
+    /// also mirror onto `fm_ops[0]`, which is the per-operator slot the FM
+    /// engine actually evaluates (see `FmOpParams`).
+    pub fm_env_curve: FmEnvCurve,
+    /// Carrier-target FM sends `fm{i}0`/`fmi{i}0` for `i = 2..=8` (index
+    /// `i - 1`): operator `i` modulating the carrier (op 1 / the 2-op carrier
+    /// phase) with a one-sample delay. `fm10` keeps its historical meaning
+    /// (`fm_index`). All-zero by default (no carrier send).
+    pub fm_carrier: [f32; MAX_FM_OPERATORS],
     pub fm_ops: [FmOpParams; MAX_FM_OPERATORS],
     pub fm_matrix: [[f32; MAX_FM_OPERATORS]; MAX_FM_OPERATORS],
+
+    /// Static wavetable position `wt`/`wavetablePosition` in `[0.0, 1.0]`.
+    /// A `WavetablePosition` modulation lane (evaluator/crossfader) replaces
+    /// this base value per sample; `wt_env`/wt-LFO contributions add to it.
+    pub wavetable_position: f32,
+    /// Static wavetable warp amount `warp`/`wavetableWarp` in `[0.0, 1.0]`.
+    pub wavetable_warp: f32,
+    /// Wavetable warp mode `warpmode`/`wavetableWarpMode`.
+    pub wavetable_warp_mode: WarpMode,
+    /// Position-envelope amount `wtenv` (multiplies the `wt_*` ADSR below).
+    pub wavetable_pos_env: f32,
+    pub wt_attack: f32,
+    pub wt_decay: f32,
+    pub wt_sustain: f32,
+    pub wt_release: f32,
+    /// Wavetable-position LFO (`wtrate`/`wtsync`, `wtdepth`, `wtshape`,
+    /// `wtdc`, `wtskew` keys).
+    pub wt_rate: f32,
+    pub wt_depth: f32,
+    pub wt_shape: LfoShape,
+    /// Additive DC offset of the position LFO (neutral `0.0`).
+    pub wt_dc: f32,
+    /// Position-LFO skew in `(0.0, 1.0)` (neutral `0.5`, only bends
+    /// Tri/Square shapes — see `modulation::lfo_shape_value_skewed`).
+    pub wt_skew: f32,
+    /// Warp-envelope amount `warpenv` (multiplies the `warp_*` ADSR below).
+    pub wavetable_warp_env: f32,
+    pub warp_attack: f32,
+    pub warp_decay: f32,
+    pub warp_sustain: f32,
+    pub warp_release: f32,
+    /// Wavetable-warp LFO (`warprate`/`warpsync`, `warpdepth`, `warpshape`,
+    /// `warpdc`, `warpskew` keys).
+    pub warp_rate: f32,
+    pub warp_depth: f32,
+    pub warp_shape: LfoShape,
+    pub warp_dc: f32,
+    pub warp_skew: f32,
+    /// Initial-phase randomness `wtphaserand`/`wavetablePhaseRand` in
+    /// `[0.0, 1.0]` (deterministic per-voice hash, see engine activation).
+    pub wavetable_phase_rand: f32,
 
     pub zzfx: ZzfxParams,
     pub soundfont: SoundFontVoiceParams,
@@ -484,11 +662,46 @@ pub struct TriggerEvent {
     pub crush: f32,
     pub shape: f32,
     pub distort: f32,
+    /// Postgain of the distort stage (`distortvol`/`distvol`); applied only
+    /// while `distort > 0.0` (superdough inserts the distort node only when
+    /// `distort` is present). `1.0` is neutral.
+    pub distort_vol: f32,
+    /// Waveshaper algorithm (`distorttype`/`disttype`); see `DistortionMode`.
+    pub distort_type: DistortionMode,
+    /// Filter-envelope anchor `fanchor` in `[0.0, 1.0]`: `0.0` (default,
+    /// historical) is unipolar-up from the base cutoff, `0.5` is bipolar
+    /// around it, `1.0` is unipolar-down.
+    pub fanchor: f32,
 
     pub tremolo_rate: f32,
     pub tremolo_depth: f32,
     pub tremolo_shape: LfoShape,
     pub tremolo_phase: f32,
+    /// Tremolo LFO skew/duty `tremoloskew` in `(0.0, 1.0)` (neutral `0.5`;
+    /// bends Tri peak position / Square duty, Sine ignores it — superdough
+    /// `getLfo` skew semantics).
+    pub tremolo_skew: f32,
+    /// Voice-local chorus mix `chorus` in `[0.0, 1.0]` (`0.0` = bypassed).
+    pub chorus: f32,
+    /// Chorus LFO rate (Hz); no reference control key (only `chorus` mix is
+    /// registered in Strudel), settable via the Rust API. Default `0.7`.
+    pub chorus_rate: f32,
+    /// Chorus delay-depth in seconds around a fixed `15 ms` base delay
+    /// (Rust-API only, like `chorus_rate`). Default `0.0025`.
+    pub chorus_depth: f32,
+    /// SuperDirt `freeze`: loop-hold the sample/wavetable region (loop the
+    /// played region for the voice duration). No-op for synth oscillators,
+    /// which already sustain for the voice duration.
+    pub freeze: bool,
+    /// SuperDirt `octer` octave-up mix in `[0.0, 1.0]` (DC-blocked full-wave
+    /// rectification; see `fx::OctaveUpEffect`). `octersub`/`octersubsub`
+    /// have no primitive here and are not decoded.
+    pub octer: f32,
+    /// Transient-shaper attack emphasis `transient` in `[-1.0, 1.0]`.
+    pub transient_attack: f32,
+    /// Transient-shaper sustain emphasis `transsustain` in `[-1.0, 1.0]`.
+    /// Both `0.0` (default) bypass the shaper bit-identically.
+    pub transient_sustain: f32,
     pub compressor: CompressorParams,
     pub pan: f32,
     pub phaser: f32,
@@ -511,7 +724,86 @@ pub struct TriggerEvent {
     pub duck_count: u8,
     pub duck_attack: f32,
     pub duck_depth: f32,
+    /// Ducking onset offset in seconds (`duckonset`/`duckons`): the duck
+    /// impulse is delayed by this long after voice onset. `0.0` = immediate
+    /// (historical).
+    pub duck_onset: f32,
     pub orbit_send_count: u8,
+    /// Pre-bus send gain `busgain`/`bgain` (multiplies the voice contribution
+    /// written into its orbit bus, after `postgain`). `1.0` is neutral.
+    /// `OrbitBus` has no gain field of its own, so this per-event send is the
+    /// slot superdough's `busgain` (a per-voice `effectSend` into the orbit
+    /// bus node) maps onto.
+    pub bus_gain: f32,
+    /// Output channel pair `channels`/`ch`, stored verbatim (Strudel values
+    /// are 1-based, e.g. `[1, 2]` or `"3:4"`). NOTE: the engine's mixdown /
+    /// per-orbit multichannel routing does not yet honor per-voice channel
+    /// pairs (voices sum into per-orbit buses first); this field is decoded
+    /// and carried for the routing layer above the DSP crate.
+    pub channels: [u8; 2],
+
+    // Continuous k-rate modulation sources (`PP-01`/`PP-02`), evaluated by the
+    // engine into per-voice `ModulationBusTable` ramps every 64-sample
+    // sub-block. A zero `depth` (or zero `rate`) disables that lane entirely,
+    // preserving the legacy discrete behaviour bit-for-bit.
+    /// LFO rate (Hz) modulating `gain`; `0.0` disables the gain lane.
+    pub mod_gain_rate: f32,
+    /// Gain modulation depth in `[0.0, 1.0]` (tremolo-style: `1 - depth * (1 - lfo)`).
+    pub mod_gain_depth: f32,
+    /// LFO rate (Hz) modulating the low-pass cutoff; `0.0` disables the lane.
+    pub mod_lpf_rate: f32,
+    /// Low-pass modulation depth in octaves around `lpf` (bipolar, `lfo - 0.5`).
+    pub mod_lpf_depth: f32,
+    /// LFO rate (Hz) modulating `pan`; `0.0` disables the pan lane.
+    pub mod_pan_rate: f32,
+    /// Pan modulation depth in `[0.0, 1.0]` around `pan` (bipolar, `lfo - 0.5`).
+    pub mod_pan_depth: f32,
+    /// Shared waveshape for the three modulation LFOs above.
+    pub mod_shape: LfoShape,
+    /// Initial phase in `[0.0, 1.0)` shared by the three modulation LFOs.
+    pub mod_phase: f32,
+    /// Low-pass LFO depth in absolute Hz (`lpdepthfrequency`/`lpdepthfreq`).
+    /// When non-zero it takes precedence over the octave `mod_lpf_depth`
+    /// (superdough `depthfrequency ?? depth * frequency`). `0.0` = disabled.
+    pub mod_lpf_depth_freq: f32,
+    /// Per-filter LFO shape override (`lpshape`); used only when
+    /// `mod_lpf_shape_set` is true, otherwise the shared `mod_shape` applies
+    /// (preserving the historical shared-shape behaviour).
+    pub mod_lpf_shape: LfoShape,
+    pub mod_lpf_shape_set: bool,
+    /// Low-pass LFO DC offset (`lpdc`); the LFO value is `shape + dc`, so the
+    /// default `-0.5` reproduces the historical bipolar `shape - 0.5`.
+    pub mod_lpf_dc: f32,
+    /// Low-pass LFO skew (`lpskew`, neutral `0.5`).
+    pub mod_lpf_skew: f32,
+    /// LFO rate (Hz) modulating the high-pass cutoff (`hprate`/`hpsync`);
+    /// `0.0` disables the lane.
+    pub mod_hpf_rate: f32,
+    /// High-pass modulation depth in octaves around `hpf` (`hpdepth`).
+    pub mod_hpf_depth: f32,
+    /// High-pass LFO depth in absolute Hz (`hpdepthfrequency`/`hpdepthfreq`).
+    pub mod_hpf_depth_freq: f32,
+    /// High-pass LFO shape override (`hpshape`) + explicit-set flag.
+    pub mod_hpf_shape: LfoShape,
+    pub mod_hpf_shape_set: bool,
+    /// High-pass LFO DC offset (`hpdc`, default `-0.5` = bipolar).
+    pub mod_hpf_dc: f32,
+    /// High-pass LFO skew (`hpskew`, neutral `0.5`).
+    pub mod_hpf_skew: f32,
+    /// LFO rate (Hz) modulating the band-pass cutoff (`bprate`/`bpsync`);
+    /// `0.0` disables the lane.
+    pub mod_bp_rate: f32,
+    /// Band-pass modulation depth in octaves around `bpf` (`bpdepth`).
+    pub mod_bp_depth: f32,
+    /// Band-pass LFO depth in absolute Hz (`bpdepthfrequency`/`bpdepthfreq`).
+    pub mod_bp_depth_freq: f32,
+    /// Band-pass LFO shape override (`bpshape`) + explicit-set flag.
+    pub mod_bp_shape: LfoShape,
+    pub mod_bp_shape_set: bool,
+    /// Band-pass LFO DC offset (`bpdc`, default `-0.5` = bipolar).
+    pub mod_bp_dc: f32,
+    /// Band-pass LFO skew (`bpskew`, neutral `0.5`).
+    pub mod_bp_skew: f32,
 }
 
 impl Default for TriggerEvent {
@@ -576,9 +868,36 @@ impl TriggerEvent {
             fmattack: 0.002,
             fmdecay: 0.05,
             fmsustain: 0.5,
+            fmrelease: 0.05,
             fmenv: 1.0,
+            fm_env_curve: FmEnvCurve::Linear,
+            fm_carrier: [0.0; MAX_FM_OPERATORS],
             fm_ops: [FmOpParams::default(); MAX_FM_OPERATORS],
             fm_matrix: [[0.0; MAX_FM_OPERATORS]; MAX_FM_OPERATORS],
+            wavetable_position: 0.0,
+            wavetable_warp: 0.0,
+            wavetable_warp_mode: WarpMode::None,
+            wavetable_pos_env: 0.0,
+            wt_attack: 0.0,
+            wt_decay: 0.5,
+            wt_sustain: 0.0,
+            wt_release: 0.1,
+            wt_rate: 0.0,
+            wt_depth: 0.0,
+            wt_shape: LfoShape::Sine,
+            wt_dc: 0.0,
+            wt_skew: 0.5,
+            wavetable_warp_env: 0.0,
+            warp_attack: 0.0,
+            warp_decay: 0.5,
+            warp_sustain: 0.0,
+            warp_release: 0.1,
+            warp_rate: 0.0,
+            warp_depth: 0.0,
+            warp_shape: LfoShape::Sine,
+            warp_dc: 0.0,
+            warp_skew: 0.5,
+            wavetable_phase_rand: 0.0,
             zzfx: ZzfxParams::default(),
             soundfont: SoundFontVoiceParams::default(),
             karplus: KarplusStrongParams::default(),
@@ -612,10 +931,21 @@ impl TriggerEvent {
             crush: 0.0,
             shape: 0.0,
             distort: 0.0,
+            distort_vol: 1.0,
+            distort_type: DistortionMode::SoftClipTanh,
+            fanchor: 0.0,
             tremolo_rate: 0.0,
             tremolo_depth: 0.0,
             tremolo_shape: LfoShape::Sine,
             tremolo_phase: 0.0,
+            tremolo_skew: 0.5,
+            chorus: 0.0,
+            chorus_rate: 0.7,
+            chorus_depth: 0.0025,
+            freeze: false,
+            octer: 0.0,
+            transient_attack: 0.0,
+            transient_sustain: 0.0,
             compressor: CompressorParams::default(),
             pan: 0.5,
             phaser: 0.0,
@@ -637,7 +967,37 @@ impl TriggerEvent {
             duck_count: 0,
             duck_attack: 0.2,
             duck_depth: 0.0,
+            duck_onset: 0.0,
             orbit_send_count: 1,
+            bus_gain: 1.0,
+            channels: [1, 2],
+            mod_gain_rate: 0.0,
+            mod_gain_depth: 0.0,
+            mod_lpf_rate: 0.0,
+            mod_lpf_depth: 0.0,
+            mod_pan_rate: 0.0,
+            mod_pan_depth: 0.0,
+            mod_shape: LfoShape::Sine,
+            mod_phase: 0.0,
+            mod_lpf_depth_freq: 0.0,
+            mod_lpf_shape: LfoShape::Sine,
+            mod_lpf_shape_set: false,
+            mod_lpf_dc: -0.5,
+            mod_lpf_skew: 0.5,
+            mod_hpf_rate: 0.0,
+            mod_hpf_depth: 0.0,
+            mod_hpf_depth_freq: 0.0,
+            mod_hpf_shape: LfoShape::Sine,
+            mod_hpf_shape_set: false,
+            mod_hpf_dc: -0.5,
+            mod_hpf_skew: 0.5,
+            mod_bp_rate: 0.0,
+            mod_bp_depth: 0.0,
+            mod_bp_depth_freq: 0.0,
+            mod_bp_shape: LfoShape::Sine,
+            mod_bp_shape_set: false,
+            mod_bp_dc: -0.5,
+            mod_bp_skew: 0.5,
         }
     }
 

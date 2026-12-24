@@ -3,8 +3,8 @@
 //! 20-Parameter ZZFX (`DSP-05`), Karplus-Strong, and Inline `>>` Modular DSP Pipe (`CK-05`).
 
 use crate::events::{
-    FmOpParams, KarplusStrongParams, MAX_FM_OPERATORS, MAX_PARTIALS, Waveform, ZzfxParams,
-    ZzfxShape, sanitize_f32_finite, soft_limit_feedback,
+    FmEnvCurve, FmOpParams, KarplusStrongParams, MAX_FM_OPERATORS, MAX_PARTIALS, WarpMode,
+    Waveform, ZzfxParams, ZzfxShape, sanitize_f32_finite, soft_limit_feedback,
 };
 use core::f32::consts::TAU;
 
@@ -300,11 +300,63 @@ impl AdditiveOscillator {
     }
 }
 
+/// Shaped `0.0..=1.0` progress for one envelope segment (`fmenv` curve).
+/// `Exp` is a normalized exponential ramp `(1000^p - 1) / 999` (the cheap
+/// analogue of WebAudio `exponentialRampToValueAtTime`); `Linear` is `p`.
+#[inline]
+fn fm_env_segment(p: f32, curve: FmEnvCurve) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    match curve {
+        FmEnvCurve::Linear => p,
+        FmEnvCurve::Exp => ((1000.0f32).powf(p) - 1.0) / 999.0,
+    }
+}
+
+/// Per-operator FM envelope level at elapsed time `t` (seconds), with the
+/// note held until `note_off_s` (`f32::INFINITY` = never released here) and
+/// released over `op.release` afterwards. Attack `0.0` is instant, decay
+/// `0.0` is skipped and sustain `1.0` (all defaults) yields a constant `1.0`,
+/// preserving the historical FM sound exactly. Release is linear for both
+/// curves (documented simplification; attack/decay use the `fmenv` curve).
+pub fn fm_op_env_value(op: &FmOpParams, t: f32, note_off_s: f32) -> f32 {
+    let sus = sanitize_f32_finite(op.sustain).clamp(0.0, 1.0);
+    let level_at = |time: f32| -> f32 {
+        let attack = sanitize_f32_finite(op.attack).max(0.0);
+        let decay = sanitize_f32_finite(op.decay).max(0.0);
+        if attack > 0.0 && time < attack {
+            fm_env_segment(time / attack, op.env_curve)
+        } else if decay > 0.0 && time < attack + decay {
+            let p = (time - attack) / decay;
+            1.0 + (sus - 1.0) * fm_env_segment(p, op.env_curve)
+        } else {
+            sus
+        }
+    };
+    let t = sanitize_f32_finite(t).max(0.0);
+    if t < note_off_s {
+        level_at(t)
+    } else {
+        let release = sanitize_f32_finite(op.release).max(0.0);
+        if release <= 0.0 {
+            return 0.0;
+        }
+        let rel_p = ((t - note_off_s) / release).clamp(0.0, 1.0);
+        level_at(note_off_s) * (1.0 - rel_p)
+    }
+}
+
 /// 8-Operator FM Matrix Synthesizer (`fm1..fm8`, `fm13`, and 2-op `fm`/`fmh` compatibility — `DSP-04`).
 #[derive(Clone, Copy, Debug)]
 pub struct FmMatrixSynthesizer {
     pub phases: [f32; MAX_FM_OPERATORS],
     pub prev_outputs: [f32; MAX_FM_OPERATORS],
+    /// Samples rendered since construction/reset; drives the per-operator
+    /// ADSR envelopes (`FmOpParams::attack`…). Reset by `Default`.
+    pub sample_count: u64,
+    /// Note-off frame for the per-operator envelopes; the engine sets this
+    /// to the voice note-off (`duration_samples`) at activation.
+    /// `u64::MAX` (default) = sustain forever.
+    pub note_off_frames: u64,
 }
 
 impl Default for FmMatrixSynthesizer {
@@ -312,6 +364,8 @@ impl Default for FmMatrixSynthesizer {
         Self {
             phases: [0.0; MAX_FM_OPERATORS],
             prev_outputs: [0.0; MAX_FM_OPERATORS],
+            sample_count: 0,
+            note_off_frames: u64::MAX,
         }
     }
 }
@@ -329,9 +383,56 @@ impl FmMatrixSynthesizer {
         ops: &[FmOpParams; MAX_FM_OPERATORS],
         matrix: &[[f32; MAX_FM_OPERATORS]; MAX_FM_OPERATORS],
     ) -> f32 {
+        self.next_sample_ex(
+            carrier_freq_hz,
+            sample_rate,
+            fm_index,
+            fmh,
+            fm_env_val,
+            ops,
+            matrix,
+            &[0.0; MAX_FM_OPERATORS],
+        )
+    }
+
+    /// Like [`Self::next_sample`] plus the carrier-target sends `fm{i}0`
+    /// (`carrier[src]`, `src >= 1`): operator `src` modulating the carrier
+    /// (op 0) phase with a one-sample delay (its current-sample output is
+    /// not computed yet when op 0 runs, exactly like matrix `src > dst`
+    /// paths read `prev_outputs`). Per-operator envelopes scale each
+    /// modulator's contribution (superdough env-gains the modulator output
+    /// before it drives a target frequency); with default op ADSR they are
+    /// all `1.0`, so the legacy output is unchanged. `fm_env_val` scales
+    /// only the 2-op beta, as before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_sample_ex(
+        &mut self,
+        carrier_freq_hz: f32,
+        sample_rate: f32,
+        fm_index: f32,
+        fmh: f32,
+        fm_env_val: f32,
+        ops: &[FmOpParams; MAX_FM_OPERATORS],
+        matrix: &[[f32; MAX_FM_OPERATORS]; MAX_FM_OPERATORS],
+        carrier: &[f32; MAX_FM_OPERATORS],
+    ) -> f32 {
         let sr = sample_rate.max(1.0);
+        let elapsed_s = (self.sample_count as f32) / sr;
+        let note_off_s = if self.note_off_frames == u64::MAX {
+            f32::INFINITY
+        } else {
+            (self.note_off_frames as f32) / sr
+        };
+        let mut env_vals = [0.0f32; MAX_FM_OPERATORS];
+        for (i, op) in ops.iter().enumerate() {
+            let amt = sanitize_f32_finite(op.env_amount).max(0.0);
+            env_vals[i] = fm_op_env_value(op, elapsed_s, note_off_s) * amt;
+        }
+        self.sample_count = self.sample_count.wrapping_add(1);
+
         let matrix_active = ops.iter().any(|o| o.level > 0.0)
-            || matrix.iter().any(|row| row.iter().any(|&v| v != 0.0));
+            || matrix.iter().any(|row| row.iter().any(|&v| v != 0.0))
+            || carrier.iter().any(|&v| v != 0.0);
 
         if !matrix_active {
             let mod_freq = carrier_freq_hz * fmh.max(0.01);
@@ -339,7 +440,9 @@ impl FmMatrixSynthesizer {
             let car_dt = (carrier_freq_hz / sr).fract();
             let mod_sig = (self.phases[1] * TAU).sin();
             self.phases[1] = (self.phases[1] + mod_dt).fract();
-            let beta = fm_index * fm_env_val;
+            // 2-op modulator is operator 2's role: its per-op envelope
+            // (`fm*2` keys -> `ops[1]`) scales the beta alongside `fmenv`.
+            let beta = fm_index * fm_env_val * env_vals[1];
             let out = (self.phases[0] * TAU + beta * mod_sig).sin();
             self.phases[0] = (self.phases[0] + car_dt).fract();
             return out;
@@ -357,7 +460,14 @@ impl FmMatrixSynthesizer {
                     } else {
                         self.prev_outputs[src]
                     };
-                    phase_mod += idx_val * mod_out;
+                    phase_mod += idx_val * mod_out * env_vals[src];
+                }
+            }
+            if dst == 0 {
+                for src in 1..MAX_FM_OPERATORS {
+                    if carrier[src] != 0.0 {
+                        phase_mod += carrier[src] * self.prev_outputs[src] * env_vals[src];
+                    }
                 }
             }
             if ops[dst].feedback != 0.0 {
@@ -372,6 +482,220 @@ impl FmMatrixSynthesizer {
         }
         self.prev_outputs = current_out;
         bus_sum
+    }
+}
+
+/// Warps oscillator phase `phase` in `[0.0, 1.0)` by `amt` under `mode`
+/// (superdough `WavetableOscillatorProcessor::_warpPhase`, `worklets.mjs`).
+/// Implemented modes: None, Asym, Mirror, BendP/M/Mp, Sync, Quant, Fold,
+/// Pwm, Orbit, Spin, Chaos, Reciprocal, Wormhole, Logistic, Sigmoid, Flip
+/// (phase unchanged; sign flip applied by the caller). Primes, Binary,
+/// Brownian and Fractal degrade to Asym (documented simplification: their
+/// reference forms need prime/bit-reversal/noise tables; the amount still
+/// bends the phase audibly).
+pub fn warp_phase(phase: f32, amt: f32, mode: WarpMode) -> f32 {
+    let p = sanitize_f32_finite(phase).fract();
+    let p = if p < 0.0 { p + 1.0 } else { p };
+    let a = sanitize_f32_finite(amt).clamp(0.0, 1.0);
+    let asym = |phase: f32, amt: f32| -> f32 {
+        let split = 0.01 + 0.99 * amt;
+        if phase < split {
+            (0.5 * phase) / split
+        } else {
+            0.5 + (0.5 * (phase - split)) / (1.0 - split)
+        }
+    };
+    match mode {
+        WarpMode::None | WarpMode::Flip => p,
+        WarpMode::Asym
+        | WarpMode::Primes
+        | WarpMode::Binary
+        | WarpMode::Brownian
+        | WarpMode::Fractal => asym(p, a),
+        WarpMode::Mirror => {
+            let x = asym(p, a);
+            1.0 - (2.0 * x - 1.0).abs()
+        }
+        WarpMode::BendP => p.powf(1.0 + 3.0 * a),
+        WarpMode::BendM => p.powf(1.0 / (1.0 + 3.0 * a)),
+        WarpMode::BendMp => {
+            if a < 0.5 {
+                p.powf(1.0 + 3.0 * (1.0 - 2.0 * a))
+            } else {
+                p.powf(1.0 / (1.0 + 3.0 * (2.0 * a - 1.0)))
+            }
+        }
+        WarpMode::Sync => (p * 16.0f32.powf(a * a)).fract(),
+        WarpMode::Quant => {
+            let bits = 12.0 + (2.0 - 12.0) * a;
+            let n = 2.0f32.powf(bits).round().max(1.0);
+            (p * n).floor() / n
+        }
+        WarpMode::Fold => {
+            let k = 1.0 + (7.0 * a).round().max(1.0);
+            ((k * p).fract() - 0.5).abs() * 2.0
+        }
+        WarpMode::Pwm => {
+            let w = (0.5 + 0.49 * (2.0 * a - 1.0)).clamp(0.01, 0.99);
+            if p < w {
+                (p / w) * 0.5
+            } else {
+                0.5 + ((p - w) / (1.0 - w)) * 0.5
+            }
+        }
+        WarpMode::Orbit => (p + 0.5 * a * (TAU * 3.0 * p).sin()).fract(),
+        WarpMode::Spin => {
+            let bits = 6.0 + (1.0 - 6.0) * a;
+            let n = 2.0f32.powf(bits).round().max(1.0);
+            (p + 0.5 * a * (TAU * n * p).sin()).fract()
+        }
+        WarpMode::Chaos => {
+            let r = 3.7 + 0.3 * a;
+            ((1.0 - a) * p + a * (r * p * (1.0 - p))).clamp(0.0, 1.0)
+        }
+        WarpMode::Reciprocal => {
+            let g = 2.0 + 4.0 * a;
+            let den = p + (1.0 - p) * g;
+            if den > 1.0e-12 {
+                ((p * g) / den).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        WarpMode::Wormhole => {
+            let gap = (0.8 * a).clamp(0.0, 1.0);
+            let lo = 0.5 * (1.0 - gap);
+            let hi = 0.5 * (1.0 + gap);
+            if p < lo {
+                (p / lo.max(1.0e-6)) * 0.5
+            } else if p > hi {
+                0.5 * (1.0 + (p - hi) / (1.0 - hi).max(1.0e-6))
+            } else {
+                0.5
+            }
+        }
+        WarpMode::Logistic => {
+            let r = 3.6 + 0.4 * a;
+            let iters = 1 + (2.0 * a).round() as u32;
+            let mut x = p;
+            for _ in 0..iters {
+                x = r * x * (1.0 - x);
+            }
+            x.clamp(0.0, 1.0)
+        }
+        WarpMode::Sigmoid => {
+            let k = 1.0 + 10.0 * a;
+            let y = |x: f32| 1.0 / (1.0 + (-k * x).exp());
+            let (y0, y1) = (y(-0.5), y(0.5));
+            ((y(p - 0.5) - y0) / (y1 - y0).max(1.0e-12)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Linear-interpolated wrap-around read of a single-cycle wavetable at
+/// `phase` in `[0.0, 1.0)` (superdough `_sampleFrame`).
+pub fn sample_wavetable_table(table: &[f32], phase: f32) -> f32 {
+    if table.is_empty() {
+        return 0.0;
+    }
+    let len = table.len() as f32;
+    let pos = sanitize_f32_finite(phase).fract() * len;
+    let pos = if pos < 0.0 { pos + len } else { pos };
+    let i = (pos.floor() as usize) % table.len();
+    let frac = pos - pos.floor();
+    let a = table[i];
+    let b = table[(i + 1) % table.len()];
+    a + (b - a) * frac
+}
+
+/// Minimal wavetable oscillator: scans a single-cycle table (or, with no
+/// loaded table, a built-in harmonic morph) at `position`, with phase
+/// `warp` under `mode`. Built-in morph: `position` `0.0` is a saw-harmonic
+/// spectrum (`1/k`), `1.0` is square-harmonic (odd `1/k` only), interpolated
+/// per harmonic — a deliberately small stand-in for AKWF multi-frame tables.
+/// For a loaded single-cycle buffer, `position` morphs the table toward a
+/// sine (the buffer type here carries one cycle, not a frame stack).
+#[derive(Clone, Copy, Debug)]
+pub struct WavetableOscillator {
+    pub phase: f32,
+}
+
+impl Default for WavetableOscillator {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl WavetableOscillator {
+    /// Creates a wavetable oscillator at `initial_phase` in `[0.0, 1.0)`.
+    pub const fn new(initial_phase: f32) -> Self {
+        Self {
+            phase: initial_phase,
+        }
+    }
+
+    fn advance(&mut self, freq_hz: f32, sample_rate: f32) -> f32 {
+        let p0 = self.phase;
+        let dt = (freq_hz.abs() / sample_rate.max(1.0)).clamp(0.0, 0.499);
+        self.phase = (p0 + dt).fract();
+        p0
+    }
+
+    /// Next sample from the built-in harmonic-morph table.
+    pub fn next_sample(
+        &mut self,
+        freq_hz: f32,
+        sample_rate: f32,
+        position: f32,
+        warp: f32,
+        mode: WarpMode,
+    ) -> f32 {
+        let p0 = self.advance(freq_hz, sample_rate);
+        let warped = warp_phase(p0, warp, mode);
+        let theta = warped * TAU;
+        let pos = sanitize_f32_finite(position).clamp(0.0, 1.0);
+        let sr = sample_rate.max(1.0);
+        let mut sum = 0.0f32;
+        for k in 1..=8usize {
+            if (k as f32) * freq_hz.abs() >= 0.5 * sr {
+                continue;
+            }
+            let kf = k as f32;
+            let saw_amp = 1.0 / kf;
+            let sq_amp = if k % 2 == 1 { 1.0 / kf } else { 0.0 };
+            let amp = saw_amp + (sq_amp - saw_amp) * pos;
+            sum += amp * (kf * theta).sin();
+        }
+        let s = sum * 0.64;
+        if mode == WarpMode::Flip && p0 < sanitize_f32_finite(warp).clamp(0.0, 1.0) {
+            -s
+        } else {
+            s
+        }
+    }
+
+    /// Next sample scanning the loaded single-cycle `table`, morphing toward
+    /// a sine core by `position`.
+    pub fn next_from_buffer(
+        &mut self,
+        table: &[f32],
+        freq_hz: f32,
+        sample_rate: f32,
+        position: f32,
+        warp: f32,
+        mode: WarpMode,
+    ) -> f32 {
+        let p0 = self.advance(freq_hz, sample_rate);
+        let warped = warp_phase(p0, warp, mode);
+        let s = sample_wavetable_table(table, warped);
+        let pos = sanitize_f32_finite(position).clamp(0.0, 1.0);
+        let sine = (warped * TAU).sin();
+        let m = s * (1.0 - pos) + sine * pos;
+        if mode == WarpMode::Flip && p0 < sanitize_f32_finite(warp).clamp(0.0, 1.0) {
+            -m
+        } else {
+            m
+        }
     }
 }
 

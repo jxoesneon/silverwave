@@ -4,11 +4,12 @@
 use crate::combinators::{fastcat, pure, silence};
 use crate::rational::Time;
 use crate::span::{Context, Hap, SourceLocation, TimeSpan};
-use crate::value::{ControlMap, QueryContext, State, Value};
+use crate::value::{ControlMap, NoteValue, QueryContext, State, Value};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc as StdArc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Debug;
 
 /// Query function type: pure, deterministic mapping from `State` to `Vec<Hap<T>>`.
 pub type QueryFn<T> = dyn Fn(&State) -> Vec<Hap<T>> + Send + Sync + 'static;
@@ -193,6 +194,187 @@ impl<T: 'static> Pattern<T> {
         })
     }
 
+    /// Transforms every hap's `Context` with `f` (Strudel `withContext`).
+    pub fn with_context<F>(&self, f: F) -> Self
+    where
+        F: Fn(&Context) -> Context + Send + Sync + 'static,
+    {
+        self.with_hap(move |mut h| {
+            h.context = f(&h.context);
+            h
+        })
+    }
+
+    /// Replaces every hap's `Context` with `ctx` (Strudel `setContext`).
+    pub fn set_context(&self, ctx: Context) -> Self {
+        self.with_hap(move |mut h| {
+            h.context = ctx.clone();
+            h
+        })
+    }
+
+    /// Clears every hap's `Context` to empty (Strudel `stripContext`).
+    pub fn strip_context(&self) -> Self {
+        self.set_context(Context::empty())
+    }
+
+    /// Strudel `logValues()` parity: tags every hap with `log:<debug-of-value>`
+    /// in its `Context`, leaving spans and values untouched. Requires no
+    /// `std` logger — the tags are the log record; a GUI/devtools consumer
+    /// can surface them. Use [`Self::log_values_with`] to also emit to a
+    /// caller-provided sink at query time.
+    pub fn log_values(&self) -> Self
+    where
+        T: Debug,
+    {
+        self.with_hap(|mut hap| {
+            hap.context
+                .tags
+                .insert(alloc::format!("log:{:?}", hap.value));
+            hap
+        })
+    }
+
+    /// Strudel `log()` parity: like [`Self::log_values`] but the tag carries
+    /// the hap's whole span alongside the debug value
+    /// (`log:<begin> - <end>: <value>`), mirroring `hap.showWhole()`.
+    pub fn log(&self) -> Self
+    where
+        T: Debug,
+    {
+        self.with_hap(|mut hap| {
+            let whole = hap.whole_or_part();
+            hap.context.tags.insert(alloc::format!(
+                "log:{} - {}: {:?}",
+                whole.begin,
+                whole.end,
+                hap.value
+            ));
+            hap
+        })
+    }
+
+    /// Named variant of [`Self::log`]: tags every hap `log:<name>:<debug>`.
+    pub fn log_named(&self, name: &str) -> Self
+    where
+        T: Debug,
+    {
+        let name = name.to_string();
+        self.with_hap(move |mut hap| {
+            hap.context
+                .tags
+                .insert(alloc::format!("log:{name}:{:?}", hap.value));
+            hap
+        })
+    }
+
+    /// Sink variant of [`Self::log`]: invokes `sink` once per hap at query
+    /// time with `"[hap] <begin> - <end>: <debug>"` and also tags the hap as
+    /// [`Self::log`] does. Spans/values are unchanged; note the sink fires
+    /// per query (not per schedule), so repeated queries re-emit lines.
+    pub fn log_with<F>(&self, sink: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+        T: Debug,
+    {
+        let sink: StdArc<F> = StdArc::new(sink);
+        self.with_hap(move |mut hap| {
+            let whole = hap.whole_or_part();
+            sink(&alloc::format!(
+                "[hap] {} - {}: {:?}",
+                whole.begin,
+                whole.end,
+                hap.value
+            ));
+            hap.context.tags.insert(alloc::format!(
+                "log:{} - {}: {:?}",
+                whole.begin,
+                whole.end,
+                hap.value
+            ));
+            hap
+        })
+    }
+
+    /// Sink variant of [`Self::log_values`]: invokes `sink` once per hap at
+    /// query time with `"[hap] <debug>"` (Strudel's default `logValues`
+    /// formatter) and tags the hap as [`Self::log_values`] does.
+    pub fn log_values_with<F>(&self, sink: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+        T: Debug,
+    {
+        let sink: StdArc<F> = StdArc::new(sink);
+        self.with_hap(move |mut hap| {
+            sink(&alloc::format!("[hap] {:?}", hap.value));
+            hap.context
+                .tags
+                .insert(alloc::format!("log:{:?}", hap.value));
+            hap
+        })
+    }
+
+    /// Values of the haps in the first cycle (`[0, 1)`), delegating to
+    /// [`Self::first_cycle`] (Strudel `firstCycleValues`).
+    pub fn first_cycle_values(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.first_cycle()
+            .into_iter()
+            .map(|hap| hap.value)
+            .collect()
+    }
+
+    /// Human-readable first-cycle listing (Strudel `showFirstCycle`
+    /// accessor): one `"<value>: <begin> - <end>"` string per first-cycle hap.
+    pub fn show_first_cycle_values(&self) -> Vec<String>
+    where
+        T: Debug,
+    {
+        self.first_cycle()
+            .iter()
+            .map(|hap| {
+                let whole = hap.whole_or_part();
+                alloc::format!("{:?}: {} - {}", hap.value, whole.begin, whole.end)
+            })
+            .collect()
+    }
+
+    /// Strudel `showFirstCycle` parity (pattern-returning form): tags haps
+    /// whose `part` intersects the first cycle `[0, 1)` with the
+    /// `showFirstCycle` marker so a GUI can render just those haps.
+    /// Spans and values are unchanged; haps outside cycle 0 are untagged.
+    pub fn show_first_cycle(&self) -> Self {
+        self.with_hap(|mut hap| {
+            if hap.part.begin < Time::one() && hap.part.end > Time::zero() {
+                hap.context.tags.insert("showFirstCycle".to_string());
+            }
+            hap
+        })
+    }
+
+    /// Scope marker (Strudel `.scope()` inline-viz parity): tags every hap
+    /// with the `scope` context tag so a GUI inline-visualisation pass can
+    /// pick the haps out later. Spans and values are unchanged.
+    pub fn scope(&self) -> Self {
+        self.tag("scope")
+    }
+
+    /// Maps every value through `fmt` into a `Pattern<String>` (generic
+    /// form of Strudel `stringifyValues`, which needs a formatter here
+    /// because `T` carries no `Display` bound in general). Spans and
+    /// contexts are preserved.
+    pub fn stringify_values_with<F>(&self, fmt: F) -> Pattern<String>
+    where
+        F: Fn(&T) -> String + Send + Sync + 'static,
+    {
+        self.with_hap(move |hap| {
+            let rendered = fmt(&hap.value);
+            hap.with_value(|_| rendered)
+        })
+    }
+
     /// Opts a controller/signal pattern into reading pattern-warped `local_span` rather than
     /// `global_span` (`PP-04` `.localTime()` / `^^var`).
     pub fn local_time(&self) -> Self {
@@ -202,6 +384,60 @@ impl<T: 'static> Pattern<T> {
             local_ctx.global_span = state.span;
             let s = state.with_query_context(local_ctx);
             pat.query(&s)
+        })
+    }
+}
+
+/// Renders a dynamic [`Value`] the way Strudel's `stringifyValues` does:
+/// strings/notes verbatim, numbers and bools via their plain form, lists
+/// JSON-style. Used by the `Pattern<Value>` / `Pattern<ControlMap>`
+/// `stringify_values` specialisations below.
+fn stringify_value(value: &Value) -> String {
+    match value {
+        Value::String(s) | Value::Note(NoteValue::Name(s)) => s.clone(),
+        Value::Note(NoteValue::Midi(m)) => alloc::format!("{m}"),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => alloc::format!("{f}"),
+        Value::Rational(r) => r.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        Value::List(items) => {
+            let inner: Vec<String> = items.iter().map(stringify_value_json).collect();
+            alloc::format!("[{}]", inner.join(","))
+        }
+    }
+}
+
+/// JSON-flavoured rendering for list elements (strings get quoted).
+fn stringify_value_json(value: &Value) -> String {
+    match value {
+        Value::String(s) | Value::Note(NoteValue::Name(s)) => {
+            alloc::format!("\"{}\"", s.replace('"', "\\\""))
+        }
+        other => stringify_value(other),
+    }
+}
+
+impl Pattern<Value> {
+    /// Maps every value to its Strudel `stringifyValues` rendering
+    /// (`Pattern<String>`); spans and contexts are preserved.
+    pub fn stringify_values(&self) -> Pattern<String> {
+        self.stringify_values_with(stringify_value)
+    }
+}
+
+impl Pattern<ControlMap> {
+    /// Control-pattern form of `stringifyValues`: each map renders as
+    /// space-separated `key:value` pairs with values stringified like
+    /// [`stringify_value`], mirroring Strudel's compact object rendering.
+    /// Spans and contexts are preserved.
+    pub fn stringify_values(&self) -> Pattern<String> {
+        self.stringify_values_with(|map| {
+            let pairs: Vec<String> = map
+                .iter()
+                .map(|(key, value)| alloc::format!("{}:{}", key, stringify_value(value)))
+                .collect();
+            pairs.join(" ")
         })
     }
 }

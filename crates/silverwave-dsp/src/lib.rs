@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control_decode;
 pub mod engine;
 pub mod events;
 pub mod filters;
@@ -13,6 +14,7 @@ pub mod samples;
 pub mod synths;
 pub mod telemetry;
 
+pub use control_decode::*;
 pub use engine::*;
 pub use events::*;
 pub use filters::*;

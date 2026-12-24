@@ -9,22 +9,22 @@ use silverwave_mcp::{
     ActorOrigin, AudioExportFormat, CaptureVisualizerFrameRequest, CoPerformanceBridge,
     CoPerformanceSessionHub, ConfigureAbletonLinkRequest, ConfigureMidiMapRequest,
     ConfigureOrbitRequest, ConfigureOscTargetRequest, ControlValue, DecodeShareUrlRequest,
-    DefaultSandboxGuard, ERR_DSL_SYNTAX, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
-    ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR, ERR_RATE_LIMIT_EXCEEDED, ERR_READ_ONLY_VIOLATION,
-    ERR_REVISION_CONFLICT, ERR_SANDBOX_VIOLATION, ERR_WIDGET_NOT_FOUND, EncodeShareUrlRequest,
-    EvaluateBlockRequest, EvaluateBufferRequest, ExportAudioRequest, GetControlStateRequest,
-    HushRequest, ListSampleBanksRequest, LoadCsoundOrcRequest, LoadSampleSourceRequest,
+    DefaultSandboxGuard, ERR_DSL_SYNTAX, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_PARSE_ERROR,
+    ERR_RATE_LIMIT_EXCEEDED, ERR_READ_ONLY_VIOLATION, ERR_REVISION_CONFLICT, ERR_SANDBOX_VIOLATION,
+    ERR_WIDGET_NOT_FOUND, EncodeShareUrlRequest, EvaluateBlockRequest, EvaluateBufferRequest,
+    ExportAudioRequest, GetControlStateRequest, GetOrbitTelemetryRequest, HushRequest,
+    ListSampleBanksRequest, LoadCsoundOrcRequest, LoadSampleSourceRequest,
     MAX_COMMANDS_PER_AUDIO_BLOCK, MCP_RESOURCE_URIS, McpCliArgs, MidiMappingTarget,
     MidiOutboundCommand, NudgeClockRequest, PanicRequest, ParseMiniNotationRequest,
     PathSandboxGuard, PreallocatedAudioCommandRing, QuantizeGrid, QueryPatternArcRequest,
-    RateLimiterPolicy, RenderVideoRequest, RtAudioCommand, SampleSourceDescriptor,
-    SendMidiCommandRequest, SetBeatsPerCycleRequest, SetBpmRequest, SetControlStateRequest,
-    SetCpsRequest, SetCrossfaderSceneRequest, SetFillLatchRequest, SetStreamRequest,
-    SilverWaveMcpCategoryKingExtension, SilverWaveMcpPromptSurface, SilverWaveMcpServer,
-    SilverWaveMcpToolSurface, SilverWavePromptId, StreamToggleRequest, SurgicalTextEdit,
-    TidalTransitionSpec, TokenBucketRateLimiter, ToolRateCategory, TransitionStreamRequest,
-    TriggerLooperFreezeRequest, UpdateSliderRequest, ValidateSyntaxRequest, VisualizerKind,
-    VisualizerOutputFormat,
+    RateLimiterPolicy, ReadAudioTelemetryRequest, RenderVideoRequest, RtAudioCommand,
+    SampleSourceDescriptor, SendMidiCommandRequest, SetBeatsPerCycleRequest, SetBpmRequest,
+    SetControlStateRequest, SetCpsRequest, SetCrossfaderSceneRequest, SetFillLatchRequest,
+    SetStreamRequest, SilverWaveMcpCategoryKingExtension, SilverWaveMcpPromptSurface,
+    SilverWaveMcpServer, SilverWaveMcpToolSurface, SilverWavePromptId, StreamToggleRequest,
+    SurgicalTextEdit, TidalTransitionSpec, TokenBucketRateLimiter, ToolRateCategory,
+    TransitionStreamRequest, TriggerLooperFreezeRequest, UpdateSliderRequest,
+    ValidateSyntaxRequest, VisualizerKind, VisualizerOutputFormat,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -306,23 +306,33 @@ fn resource_read_and_jsonrpc_error_paths() {
         ERR_INVALID_REQUEST
     );
 
-    // JSON-RPC with whitespace around colons still initializes (251-258)
+    // JSON-RPC with whitespace around colons still initializes
     let ok = srv
         .handle_jsonrpc_payload(
             "c1",
             "{ \"jsonrpc\": \"2.0\", \"id\": 7, \"method\": \"initialize\" }",
         )
         .unwrap();
-    assert!(ok.contains("\"count\":42"));
-    assert!(ok.contains("\"count\":10"));
+    assert!(ok.contains("\"protocolVersion\""));
+    assert!(ok.contains("\"silverwave-mcp\""));
+    assert!(ok.contains("\"tools\""));
 
-    // Well-formed envelope, unknown method -> -32601 (260-263)
-    assert_eq!(
-        srv.handle_jsonrpc_payload("c1", "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}")
-            .unwrap_err()
-            .code,
-        ERR_METHOD_NOT_FOUND
-    );
+    // Well-formed envelope, unknown method -> -32601
+    let unknown = srv
+        .handle_jsonrpc_payload("c1", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nope\"}")
+        .unwrap();
+    assert!(unknown.contains("\"error\""));
+    assert!(unknown.contains("-32601"));
+
+    // tools/call dispatches (unknown tool name returns JSON-RPC error payload)
+    let tool_call = srv
+        .handle_jsonrpc_payload(
+            "c1",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}",
+        )
+        .unwrap();
+    assert!(tool_call.contains("\"error\""));
+    assert!(tool_call.contains("Unknown tool"));
 }
 
 // ----------------------------------------------------------------------------
@@ -905,7 +915,9 @@ fn visualizer_all_output_formats() {
             height_px: 100,
         })
         .unwrap();
-    assert_eq!(ast.draw_commands.as_ref().unwrap().len(), 2);
+    // Real viz punchcard over the default buffer: 2 hap rects (bd/sd)
+    // + 2 hap labels + playhead line (the old stub emitted exactly 2).
+    assert!(ast.draw_commands.as_ref().unwrap().len() > 2);
     assert!(ast.svg_markup.is_none());
     assert!(ast.png_base64.is_none());
 }
@@ -1416,4 +1428,314 @@ fn encode_share_url_buffer_code_fallback() {
         .unwrap();
     assert_eq!(enc.payload_bytes, srv.hub.buffer_code.len());
     assert!(enc.share_url.starts_with("https://strudel.cc#sw="));
+}
+
+#[test]
+fn protocol_multi_edit_order_overlap_and_cursor_inside_span() {
+    let mut hub = CoPerformanceSessionHub::new("d1 $ s(\"bd sd\")");
+    let edit = |range: core::ops::Range<usize>, replacement: &str| SurgicalTextEdit {
+        base_revision: 1,
+        new_revision: 2,
+        byte_range: range,
+        line_col_start: (1, 1),
+        line_col_end: (1, 1),
+        replacement_text: replacement.to_string(),
+        origin: agent_origin(),
+    };
+
+    // Deliberately unsorted edits are applied back-to-front; the default cursor
+    // at byte 4 lies inside the 3..6 replacement and collapses to its end.
+    let new_rev = hub
+        .apply_buffer_mutation(
+            vec![edit(10..11, "XX"), edit(3..6, "Z")],
+            None,
+            agent_origin(),
+        )
+        .unwrap();
+    assert_eq!(new_rev, 2);
+    assert_eq!(hub.human_cursors[0].cursor_byte, 4);
+    assert_eq!(hub.human_cursors[0].selection_end_byte, 4);
+
+    let overlap =
+        hub.apply_buffer_mutation(vec![edit(0..5, "a"), edit(3..8, "b")], None, agent_origin());
+    assert_err_code(overlap, ERR_WIDGET_NOT_FOUND);
+}
+
+/// Every registered tool name is dispatched by `tools/call` (no stubbed
+/// method-not-found fallback for registered tools).
+#[test]
+fn jsonrpc_tools_call_dispatches_all_registered_tools() {
+    let mut srv = SilverWaveMcpServer::default();
+    let out = std::env::temp_dir().join("silverwave_mcp_dispatch_test.wav");
+    for (idx, tool) in silverwave_mcp::MCP_ALL_42_TOOL_NAMES.iter().enumerate() {
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{{\"code\":\"d1 $ s(\\\"bd sd\\\")\",\"notation\":\"bd sd\",\"pattern_code\":\"bd sd\",\"stream_id\":\"d1\",\"output_path\":\"{}\",\"base_url\":\"https://strudel.cc/\",\"share_url\":\"https://strudel.cc/#sw=64203124207364226422\",\"source\":\".\",\"widget_id\":\"slider:0\",\"value\":0.5,\"orc_code\":\"instr 1\\nendin\"}}}}}}",
+            idx + 1,
+            tool,
+            out.to_string_lossy().replace('\\', "/")
+        );
+        let response = srv
+            .handle_jsonrpc_payload("dispatch-test", &payload)
+            .unwrap_or_else(|e| panic!("tool {tool} envelope error: {e:?}"));
+        assert!(
+            response.contains("\"jsonrpc\":\"2.0\""),
+            "tool {tool} bad response: {response}"
+        );
+        assert!(
+            !response.contains("Unknown tool"),
+            "tool {tool} was not dispatched: {response}"
+        );
+        assert!(
+            !response.contains("JSON argument decoding is not implemented"),
+            "tool {tool} hit stub fallback: {response}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------------
+// resources.rs — finite-value validation on the clock/slider/orbit/crossfader
+// setters: NaN and infinities are rejected with -32602 before any mutation,
+// while ordinary out-of-range finite values still clamp as before.
+// ----------------------------------------------------------------------------
+#[test]
+fn finite_validation_rejects_non_finite_clock_and_control_values() {
+    let mut srv = SilverWaveMcpServer::default();
+    let cps_before = srv.cps;
+
+    assert_err_code(
+        srv.set_cps(SetCpsRequest {
+            cps: f64::NAN,
+            ramp_cycles: None,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+    assert_err_code(
+        srv.set_cps(SetCpsRequest {
+            cps: 1.0,
+            ramp_cycles: Some(f64::INFINITY),
+        }),
+        ERR_INVALID_PARAMS,
+    );
+    assert!((srv.cps - cps_before).abs() < f64::EPSILON);
+
+    assert_err_code(
+        srv.set_bpm(SetBpmRequest {
+            bpm: f64::INFINITY,
+            beats_per_cycle: None,
+            ramp_cycles: None,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+    assert_err_code(
+        srv.set_bpm(SetBpmRequest {
+            bpm: 120.0,
+            beats_per_cycle: Some(f64::NAN),
+            ramp_cycles: None,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+
+    assert_err_code(
+        srv.set_beats_per_cycle(SetBeatsPerCycleRequest {
+            beats_per_cycle: f64::NAN,
+            preserve_bpm: true,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+
+    assert_err_code(
+        srv.nudge_clock(NudgeClockRequest {
+            phase_delta_cycles: Some(f64::NAN),
+            offset_ms: None,
+            slew_duration_ms: 0.0,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+    assert_err_code(
+        srv.nudge_clock(NudgeClockRequest {
+            phase_delta_cycles: None,
+            offset_ms: Some(f64::INFINITY),
+            slew_duration_ms: 0.0,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+
+    assert_err_code(
+        srv.update_slider(UpdateSliderRequest {
+            widget_id: "slider:0".to_string(),
+            value: f64::NAN,
+            patch_source_in_place: false,
+            slew_ms: 0.0,
+            expected_revision: None,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+
+    assert_err_code(
+        srv.set_crossfader_scene(SetCrossfaderSceneRequest {
+            scene_a_id: None,
+            scene_b_id: None,
+            xfader_position: f32::NAN,
+            slew_ms: 0.0,
+        }),
+        ERR_INVALID_PARAMS,
+    );
+
+    // configure_orbit validates every optional float field it applies.
+    for bad in [
+        ConfigureOrbitRequest {
+            orbit_index: 0,
+            gain_db: Some(f64::NAN),
+            pan: None,
+            muted: None,
+            reverb_room: None,
+            reverb_size: None,
+            reverb_ir_sample: None,
+            delay_send: None,
+            delay_time_sec: None,
+            delay_feedback: None,
+            duck_target_orbit: None,
+            duck_attack_sec: None,
+            duck_depth: None,
+            output_channel_pair: None,
+        },
+        ConfigureOrbitRequest {
+            orbit_index: 0,
+            gain_db: None,
+            pan: Some(f64::INFINITY),
+            muted: None,
+            reverb_room: None,
+            reverb_size: None,
+            reverb_ir_sample: None,
+            delay_send: None,
+            delay_time_sec: None,
+            delay_feedback: None,
+            duck_target_orbit: None,
+            duck_attack_sec: None,
+            duck_depth: None,
+            output_channel_pair: None,
+        },
+    ] {
+        assert_err_code(srv.configure_orbit(bad), ERR_INVALID_PARAMS);
+    }
+
+    // Finite out-of-range values still clamp (existing contract preserved).
+    let clamped = srv
+        .set_cps(SetCpsRequest {
+            cps: -5.0,
+            ramp_cycles: None,
+        })
+        .unwrap();
+    assert!((clamped.cps - 0.001).abs() < 1.0e-9);
+}
+
+// ----------------------------------------------------------------------------
+// resources.rs — telemetry variants: orbit filter arms (None / Some subset /
+// Some empty / unknown index) and FFT-bin clamping in audio telemetry,
+// through both the typed API and the JSON-RPC dispatch layer.
+// ----------------------------------------------------------------------------
+#[test]
+fn orbit_and_audio_telemetry_filter_and_clamp_variants() {
+    let srv = SilverWaveMcpServer::default();
+
+    let all = srv
+        .get_orbit_telemetry(GetOrbitTelemetryRequest {
+            orbit_indices: None,
+        })
+        .unwrap();
+    assert_eq!(all.orbits.len(), 16);
+    assert_eq!(all.total_active_voices, 32);
+
+    let subset = srv
+        .get_orbit_telemetry(GetOrbitTelemetryRequest {
+            orbit_indices: Some(vec![2, 5]),
+        })
+        .unwrap();
+    assert_eq!(subset.orbits.len(), 2);
+    assert_eq!(subset.total_active_voices, 4);
+
+    let empty = srv
+        .get_orbit_telemetry(GetOrbitTelemetryRequest {
+            orbit_indices: Some(vec![]),
+        })
+        .unwrap();
+    assert!(empty.orbits.is_empty());
+    assert_eq!(empty.total_active_voices, 0);
+
+    let unknown = srv
+        .get_orbit_telemetry(GetOrbitTelemetryRequest {
+            orbit_indices: Some(vec![99]),
+        })
+        .unwrap();
+    assert!(unknown.orbits.is_empty());
+
+    // FFT bins clamp into [32, 2048].
+    let low = srv
+        .read_audio_telemetry(ReadAudioTelemetryRequest {
+            orbit_index: None,
+            fft_bins: 0,
+        })
+        .unwrap();
+    assert_eq!(low.fft_magnitude_db.len(), 32);
+    let high = srv
+        .read_audio_telemetry(ReadAudioTelemetryRequest {
+            orbit_index: Some(3),
+            fft_bins: u16::MAX,
+        })
+        .unwrap();
+    assert_eq!(high.fft_magnitude_db.len(), 2048);
+    assert!(
+        (high.hydra_uniforms.bpm - (srv.cps * 60.0 * srv.beats_per_cycle) as f32).abs() < 1.0e-6
+    );
+}
+
+#[test]
+fn jsonrpc_telemetry_and_prompts_get_error_variants() {
+    let mut srv = SilverWaveMcpServer::default();
+
+    // orbit telemetry dispatch with no "orbit" argument reports all orbits.
+    let no_orbit = srv
+        .handle_jsonrpc_payload(
+            "tele-client",
+            "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"get_orbit_telemetry\",\"arguments\":{}}}",
+        )
+        .unwrap();
+    assert!(no_orbit.contains("total_active_voices"), "{no_orbit}");
+
+    // audio telemetry dispatch with an excessive fft_bins value still works.
+    let audio = srv
+        .handle_jsonrpc_payload(
+            "tele-client",
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"read_audio_telemetry\",\"arguments\":{\"fft_bins\":99999}}}",
+        )
+        .unwrap();
+    assert!(audio.contains("integrated_lufs"), "{audio}");
+
+    // prompts/get with an unknown name -> -32602 error envelope (numeric id).
+    let bad_prompt = srv
+        .handle_jsonrpc_payload(
+            "tele-client",
+            "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"prompts/get\",\"params\":{\"name\":\"no_such_prompt\"}}",
+        )
+        .unwrap();
+    assert!(bad_prompt.contains("-32602"), "{bad_prompt}");
+    assert!(bad_prompt.contains("\"id\":43"), "{bad_prompt}");
+
+    // prompts/get with a missing name -> same -32602 arm.
+    let no_name = srv
+        .handle_jsonrpc_payload(
+            "tele-client",
+            "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"prompts/get\",\"params\":{}}",
+        )
+        .unwrap();
+    assert!(no_name.contains("-32602"), "{no_name}");
+
+    // resources/read with a non-silverwave URI surfaces the typed error.
+    let bad_uri = srv
+        .handle_jsonrpc_payload(
+            "tele-client",
+            "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///etc/passwd\"}}",
+        )
+        .unwrap();
+    assert!(bad_uri.contains("-32602"), "{bad_uri}");
 }

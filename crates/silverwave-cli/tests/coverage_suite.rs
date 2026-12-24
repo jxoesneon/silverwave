@@ -12,10 +12,11 @@
 use silverwave_cli::{
     ActiveNoteBitset, AudioEngineSafetyState, AudioSafetyInterlock, ColorChoice, DaemonArgs,
     EmergencyMidiFlushRing, EvalArgs, GlobalOptions, LivePerformanceSupervisor,
-    LiveRecoveryControlBlock, LogFormat, LogLevel, PreallocatedSessionAutosaver,
-    PwaHostingHeaderContract, RecoveryMode, ReleaseGateVerifier, RtAudioSafetyInterlock,
-    SamplerSubcommand, SilverWaveExitCode, SilverWavePackagingVerifier, Subcommand,
-    execute_cli_subcommand,
+    LiveRecoveryControlBlock, LogFormat, LogLevel, LspArgs, OscBridgeArgs, PluginBundlerArgs,
+    PreallocatedSessionAutosaver, PwaHostingHeaderContract, RecoveryMode, ReleaseGateVerifier,
+    ReplArgs, RtAudioSafetyInterlock, SamplerSubcommand, SilverWaveExitCode,
+    SilverWavePackagingVerifier, Subcommand, SupervisorAction, execute_cli_subcommand,
+    run_repl_loop,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -34,15 +35,20 @@ fn global_options_default_matches_spec() {
     assert!(!g.no_recovery_hook);
 }
 
-/// Covers `cli.rs` daemon `stop` dispatch arm (lines 274-278).
+/// Daemon `stop` against an endpoint with no daemon listening must report
+/// `ServiceUnavailable` instead of fake clean-shutdown success.
 #[test]
 fn daemon_stop_subcommand_returns_clean_shutdown() {
+    // Reserve then release a loopback port so the endpoint is known-closed.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed: std::net::SocketAddr = probe.local_addr().unwrap();
+    drop(probe);
     let global = GlobalOptions::default();
     let report = execute_cli_subcommand(
         &global,
         Subcommand::Daemon(DaemonArgs {
             socket: PathBuf::from("/tmp/sw-cov.sock"),
-            listen_tcp: None,
+            listen_tcp: Some(closed),
             pid_file: PathBuf::from("/tmp/sw-cov.pid"),
             foreground: false,
             realtime_priority: 70,
@@ -52,9 +58,11 @@ fn daemon_stop_subcommand_returns_clean_shutdown() {
             status: false,
         }),
     );
-    assert_eq!(report.exit_code, SilverWaveExitCode::Success);
-    assert_eq!(report.stdout_text, "silverwave daemon stopped cleanly");
-    assert!(report.stderr_text.is_empty());
+    assert_eq!(report.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(report.stdout_text.is_empty());
+    assert!(report.stderr_text.contains("service unavailable"));
+    assert!(report.stderr_text.contains("daemon"));
+    assert!(report.stderr_text.contains("not running"));
 }
 
 /// Covers `cli.rs` eval `--hush` early return (lines 297-301) and the
@@ -87,51 +95,92 @@ fn eval_hush_short_circuits_and_missing_file_is_no_input() {
     );
     assert_eq!(missing.exit_code, SilverWaveExitCode::NoInput);
     assert!(missing.stdout_text.is_empty());
-    assert_eq!(missing.stderr_text, "Input file does not exist");
+    assert!(missing.stderr_text.starts_with("Input file does not exist"));
 }
 
-/// Covers `cli.rs` sampler `Index`/`Pack` shared arm (lines 382-386) and the
-/// `Import` (388-392) / `List` (393-397) arms.
+/// Sampler `Index`/`Pack`/`Import`/`List` operate on the real filesystem:
+/// index writes a manifest whose digests verify, pack embeds the files,
+/// import copies a local tree into `sample_dir`, and list reports the
+/// banks actually present under `sample_dir`.
 #[test]
 fn sampler_index_pack_import_list_dispatch_arms() {
-    let global = GlobalOptions::default();
+    let root = std::env::temp_dir().join(format!("sw-sampler-cov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bank_dir = root.join("src/dirt");
+    std::fs::create_dir_all(bank_dir.join("sub")).unwrap();
+    std::fs::write(bank_dir.join("kick.wav"), b"kick-bytes").unwrap();
+    std::fs::write(bank_dir.join("sub/snare.wav"), b"snare").unwrap();
+    let sample_dir = root.join("library");
+    let global = GlobalOptions {
+        sample_dir: sample_dir.clone(),
+        ..GlobalOptions::default()
+    };
 
+    let manifest = root.join("out/samples.lock.json");
     let indexed = execute_cli_subcommand(
         &global,
         Subcommand::Sampler(SamplerSubcommand::Index {
-            dir: PathBuf::from("samples/dirt"),
-            output: PathBuf::from("out/samples.lock.json"),
+            dir: bank_dir.clone(),
+            output: manifest.clone(),
         }),
     );
-    assert_eq!(indexed.exit_code, SilverWaveExitCode::Success);
     assert_eq!(
-        indexed.stdout_text,
-        "{\"written\":\"out/samples.lock.json\"}"
+        indexed.exit_code,
+        SilverWaveExitCode::Success,
+        "{indexed:?}"
     );
+    assert!(indexed.stdout_text.contains("\"files\":2"));
+    let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(manifest_text.contains("\"digest_alg\":\"fnv1a64\""));
+    assert!(manifest_text.contains("\"path\":\"kick.wav\""));
+    assert!(manifest_text.contains("\"path\":\"sub/snare.wav\""));
 
+    let verified = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: manifest.clone(),
+            strict_licenses: false,
+        }),
+    );
+    assert_eq!(
+        verified.exit_code,
+        SilverWaveExitCode::Success,
+        "{verified:?}"
+    );
+    assert!(verified.stdout_text.contains("\"files\":2"));
+
+    let pack = root.join("out/dirt.swpack");
     let packed = execute_cli_subcommand(
         &global,
         Subcommand::Sampler(SamplerSubcommand::Pack {
-            dir: PathBuf::from("samples/dirt"),
-            output: PathBuf::from("out/dirt.swpack"),
+            dir: bank_dir.clone(),
+            output: pack.clone(),
         }),
     );
-    assert_eq!(packed.exit_code, SilverWaveExitCode::Success);
-    assert_eq!(packed.stdout_text, "{\"written\":\"out/dirt.swpack\"}");
+    assert_eq!(packed.exit_code, SilverWaveExitCode::Success, "{packed:?}");
+    let pack_bytes = std::fs::read(&pack).unwrap();
+    assert!(pack_bytes.starts_with(b"SWPACK1\n"));
+    assert!(String::from_utf8_lossy(&pack_bytes).contains("kick-bytes"));
 
     let imported = execute_cli_subcommand(
         &global,
         Subcommand::Sampler(SamplerSubcommand::Import {
-            source: "https://samples.example/dirt.zip".to_string(),
+            source: bank_dir.to_string_lossy().to_string(),
             bank_name: Some("dirt".to_string()),
-            convert_flac: true,
+            // These fixture `.wav` files are not valid WAV audio, so the
+            // FLAC conversion path (which validates the WAV header) is
+            // exercised separately in the live-backends suite.
+            convert_flac: false,
         }),
     );
-    assert_eq!(imported.exit_code, SilverWaveExitCode::Success);
     assert_eq!(
-        imported.stdout_text,
-        "{\"imported\":\"https://samples.example/dirt.zip\"}"
+        imported.exit_code,
+        SilverWaveExitCode::Success,
+        "{imported:?}"
     );
+    assert!(imported.stdout_text.contains("\"bank\":\"dirt\""));
+    assert!(sample_dir.join("dirt/kick.wav").exists());
+    assert!(sample_dir.join("samples.lock.json").exists());
 
     let listed = execute_cli_subcommand(
         &global,
@@ -140,28 +189,26 @@ fn sampler_index_pack_import_list_dispatch_arms() {
             format_json: true,
         }),
     );
-    assert_eq!(listed.exit_code, SilverWaveExitCode::Success);
-    assert_eq!(
-        listed.stdout_text,
-        "[{\"bank\":\"dirt-samples\",\"variants\":218}]"
-    );
+    assert_eq!(listed.exit_code, SilverWaveExitCode::Success, "{listed:?}");
+    assert!(listed.stdout_text.contains("\"bank\":\"dirt\""));
+    assert!(listed.stdout_text.contains("\"variants\":2"));
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Covers `main.rs` `fn main` (lines 6-23) by spawning the compiled
-/// `silverwave-cli` binary; it runs the headless `repl` default subcommand and
-/// maps the report exit code through `ExitCode`.
+/// Covers `main.rs` `fn main` by spawning the compiled binary with no
+/// arguments: the default `repl` subcommand runs the live REPL loop, and
+/// with stdin at EOF (`Command::output` uses a null stdin) it must exit
+/// `0` immediately with no output.
 #[test]
 fn silverwave_binary_main_prints_repl_banner_and_exits_zero() {
     let exe = env!("CARGO_BIN_EXE_silverwave-cli");
     let out = std::process::Command::new(exe)
         .output()
         .expect("failed to spawn silverwave-cli binary");
-    assert!(out.status.success(), "stderr: {:?}", out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("silverwave repl started (48000 Hz, 128 frames, 0.50 cps)"),
-        "unexpected stdout: {stdout:?}"
-    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {:?}", out.stderr);
+    assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
 }
 
 /// Covers `packaging.rs` `PwaHostingHeaderContract::default()` (lines 172-174)
@@ -535,5 +582,542 @@ fn handle_worker_fault_mute_standby_skips_fade_in() {
         AudioEngineSafetyState::DeClickFadeOut
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------------------------------------------------
+// Real sampler filesystem contract: missing/corrupt inputs produce typed
+// exit codes (NoInput/DataError/IoError), digest mismatches are detected
+// by recomputing the FNV-1a digest, and `List`/`Import` error arms are real.
+// ----------------------------------------------------------------------------
+#[test]
+fn sampler_error_paths_are_typed_and_real() {
+    let root = std::env::temp_dir().join(format!("sw-sampler-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let global = GlobalOptions {
+        sample_dir: root.join("library"),
+        ..GlobalOptions::default()
+    };
+
+    // Index over a missing directory -> NoInput, and no output is written.
+    let missing_manifest = root.join("out/missing.lock.json");
+    let missing = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: root.join("no-such-dir"),
+            output: missing_manifest.clone(),
+        }),
+    );
+    assert_eq!(
+        missing.exit_code,
+        SilverWaveExitCode::NoInput,
+        "{missing:?}"
+    );
+    assert!(!missing_manifest.exists());
+
+    // Index over a regular file -> DataError.
+    let a_file = root.join("a.wav");
+    std::fs::write(&a_file, b"x").unwrap();
+    let not_dir = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: a_file.clone(),
+            output: root.join("out/x.lock.json"),
+        }),
+    );
+    assert_eq!(
+        not_dir.exit_code,
+        SilverWaveExitCode::DataError,
+        "{not_dir:?}"
+    );
+
+    // Pack over a missing directory -> NoInput.
+    let missing_pack = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Pack {
+            dir: root.join("no-such-dir"),
+            output: root.join("out/x.swpack"),
+        }),
+    );
+    assert_eq!(missing_pack.exit_code, SilverWaveExitCode::NoInput);
+
+    // Index whose output parent path is blocked by a regular file -> IoError.
+    let io_blocked = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: root.clone(),
+            output: a_file.join("samples.lock.json"),
+        }),
+    );
+    assert_eq!(
+        io_blocked.exit_code,
+        SilverWaveExitCode::IoError,
+        "{io_blocked:?}"
+    );
+
+    // Verify a missing manifest -> NoInput.
+    let no_manifest = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: root.join("absent.lock.json"),
+            strict_licenses: false,
+        }),
+    );
+    assert_eq!(no_manifest.exit_code, SilverWaveExitCode::NoInput);
+
+    // Verify rejects a manifest without the fnv1a64 marker -> DataError,
+    // even when the filename contains "corrupt" (content decides now).
+    let bogus = root.join("corrupt.lock.json");
+    std::fs::write(&bogus, "{}").unwrap();
+    let bogus_report = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: bogus,
+            strict_licenses: false,
+        }),
+    );
+    assert_eq!(bogus_report.exit_code, SilverWaveExitCode::DataError);
+
+    // Digest mismatch: index, mutate a file, then verify must fail (65).
+    let bank = root.join("bank");
+    std::fs::create_dir_all(&bank).unwrap();
+    std::fs::write(bank.join("kick.wav"), b"original").unwrap();
+    let manifest = root.join("bank.lock.json");
+    let indexed = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: bank.clone(),
+            output: manifest.clone(),
+        }),
+    );
+    assert_eq!(indexed.exit_code, SilverWaveExitCode::Success);
+    std::fs::write(bank.join("kick.wav"), b"tampered!").unwrap();
+    let tampered = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: manifest.clone(),
+            strict_licenses: false,
+        }),
+    );
+    assert_eq!(
+        tampered.exit_code,
+        SilverWaveExitCode::DataError,
+        "{tampered:?}"
+    );
+    assert!(tampered.stderr_text.contains("Digest mismatch"));
+
+    // Strict-license audit: freshly indexed entries carry license UNKNOWN.
+    std::fs::write(bank.join("kick.wav"), b"original").unwrap();
+    let strict = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: manifest.clone(),
+            strict_licenses: true,
+        }),
+    );
+    assert_eq!(
+        strict.exit_code,
+        SilverWaveExitCode::DataError,
+        "{strict:?}"
+    );
+    assert!(strict.stderr_text.contains("Strict license audit"));
+
+    // Missing indexed file -> DataError naming the entry.
+    std::fs::remove_file(bank.join("kick.wav")).unwrap();
+    let gone = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest,
+            strict_licenses: false,
+        }),
+    );
+    assert_eq!(gone.exit_code, SilverWaveExitCode::DataError);
+    assert!(gone.stderr_text.contains("Missing indexed sample file"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sampler_list_import_and_empty_dir_paths() {
+    let root = std::env::temp_dir().join(format!("sw-sampler-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let sample_dir = root.join("library");
+    let global = GlobalOptions {
+        sample_dir: sample_dir.clone(),
+        ..GlobalOptions::default()
+    };
+
+    // List with a missing sample_dir -> NoInput.
+    let missing_list = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::List {
+            filter: None,
+            format_json: true,
+        }),
+    );
+    assert_eq!(missing_list.exit_code, SilverWaveExitCode::NoInput);
+
+    // Import with empty source -> UsageError; URL source -> ServiceUnavailable;
+    // missing local source -> NoInput.
+    let empty_source = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Import {
+            source: String::new(),
+            bank_name: None,
+            convert_flac: false,
+        }),
+    );
+    assert_eq!(empty_source.exit_code, SilverWaveExitCode::UsageError);
+
+    let url_source = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Import {
+            source: "https://samples.example/dirt.zip".to_string(),
+            bank_name: None,
+            convert_flac: false,
+        }),
+    );
+    assert_eq!(url_source.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(
+        url_source
+            .stderr_text
+            .contains("network import unavailable")
+    );
+
+    let missing_source = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Import {
+            source: root.join("nope").to_string_lossy().to_string(),
+            bank_name: None,
+            convert_flac: false,
+        }),
+    );
+    assert_eq!(missing_source.exit_code, SilverWaveExitCode::NoInput);
+
+    // Import a single file derives the bank name from the file stem.
+    let one = root.join("ride.wav");
+    std::fs::write(&one, b"ride").unwrap();
+    let imported_file = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Import {
+            source: one.to_string_lossy().to_string(),
+            bank_name: None,
+            convert_flac: false,
+        }),
+    );
+    assert_eq!(
+        imported_file.exit_code,
+        SilverWaveExitCode::Success,
+        "{imported_file:?}"
+    );
+    assert!(sample_dir.join("ride/ride.wav").exists());
+
+    // Text list mode prints one line per bank; JSON filter miss is empty.
+    let text_list = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::List {
+            filter: None,
+            format_json: false,
+        }),
+    );
+    assert_eq!(text_list.exit_code, SilverWaveExitCode::Success);
+    assert!(text_list.stdout_text.contains("ride: 1 variants"));
+
+    let filtered_out = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::List {
+            filter: Some("no-such-bank".to_string()),
+            format_json: true,
+        }),
+    );
+    assert_eq!(filtered_out.exit_code, SilverWaveExitCode::Success);
+    assert_eq!(filtered_out.stdout_text, "[]");
+
+    // Indexing an empty directory succeeds with zero entries and verifies.
+    let empty_dir = root.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_manifest = root.join("empty.lock.json");
+    let empty_index = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Index {
+            dir: empty_dir,
+            output: empty_manifest.clone(),
+        }),
+    );
+    assert_eq!(empty_index.exit_code, SilverWaveExitCode::Success);
+    assert!(empty_index.stdout_text.contains("\"files\":0"));
+    let empty_verify = execute_cli_subcommand(
+        &global,
+        Subcommand::Sampler(SamplerSubcommand::Verify {
+            manifest: empty_manifest,
+            strict_licenses: true,
+        }),
+    );
+    assert_eq!(
+        empty_verify.exit_code,
+        SilverWaveExitCode::Success,
+        "{empty_verify:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ----------------------------------------------------------------------------
+// Daemon status probes the live TCP endpoint then the pid file; foreground
+// bind failure, non-stdio LSP and OSC bind failure report
+// ServiceUnavailable, and the REPL loop runs to EOF over an in-memory reader.
+// ---------------------------------------------------------------------------
+#[test]
+fn daemon_status_and_unavailable_backends() {
+    let root = std::env::temp_dir().join(format!("sw-daemon-cov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let global = GlobalOptions::default();
+    let pid_file = root.join("silverwave.pid");
+    // Reserve then release a loopback port so the endpoint is known-closed.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed: std::net::SocketAddr = probe.local_addr().unwrap();
+    drop(probe);
+    let daemon =
+        |stop: bool, status: bool, foreground: bool, listen_tcp: Option<std::net::SocketAddr>| {
+            execute_cli_subcommand(
+                &global,
+                Subcommand::Daemon(DaemonArgs {
+                    socket: root.join("sw.sock"),
+                    listen_tcp,
+                    pid_file: pid_file.clone(),
+                    foreground,
+                    realtime_priority: 0,
+                    lock_memory: false,
+                    watchdog_timeout_ms: 50,
+                    stop,
+                    status,
+                }),
+            )
+        };
+
+    // Foreground start on an already-bound port -> ServiceUnavailable.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr: std::net::SocketAddr = held.local_addr().unwrap();
+    let bind_fail = daemon(false, false, true, Some(held_addr));
+    assert_eq!(
+        bind_fail.exit_code,
+        SilverWaveExitCode::ServiceUnavailable,
+        "{bind_fail:?}"
+    );
+    assert!(bind_fail.stderr_text.contains("failed to bind"));
+    assert!(!pid_file.exists());
+    drop(held);
+
+    // Status with no pid file and no live endpoint -> ServiceUnavailable.
+    let no_pid = daemon(false, true, false, Some(closed));
+    assert_eq!(no_pid.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(no_pid.stderr_text.contains("not running"));
+
+    // Status with a parseable pid file -> real Success report.
+    std::fs::write(&pid_file, "4242\n").unwrap();
+    let present = daemon(false, true, false, Some(closed));
+    assert_eq!(
+        present.exit_code,
+        SilverWaveExitCode::Success,
+        "{present:?}"
+    );
+    assert!(present.stdout_text.contains("\"pid\":4242"));
+    assert!(present.stdout_text.contains("pid_file_present"));
+
+    // Status with garbage in the pid file -> DataError.
+    std::fs::write(&pid_file, "not-a-pid").unwrap();
+    let garbage = daemon(false, true, false, Some(closed));
+    assert_eq!(garbage.exit_code, SilverWaveExitCode::DataError);
+
+    // LSP without stdio -> ServiceUnavailable (socket transport not configured).
+    let lsp = execute_cli_subcommand(
+        &global,
+        Subcommand::Lsp(LspArgs {
+            stdio: false,
+            socket_port: Some(9255),
+            pipe: None,
+            daemon_socket: None,
+            client_process_id: None,
+        }),
+    );
+    assert_eq!(lsp.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(lsp.stderr_text.contains("lsp: service unavailable"));
+    assert!(lsp.stderr_text.contains("socket transport not configured"));
+
+    // OSC bind failure (address already held) -> ServiceUnavailable.
+    let held_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let osc_listen: std::net::SocketAddr = held_udp.local_addr().unwrap();
+    let osc = execute_cli_subcommand(
+        &global,
+        Subcommand::OscBridge(OscBridgeArgs {
+            listen: osc_listen,
+            targets: vec!["127.0.0.1:57120".parse().unwrap()],
+            dialect: "superdirt".to_string(),
+            latency_secs: 0.0,
+            clock_broadcast_hz: 0,
+        }),
+    );
+    assert_eq!(osc.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(osc.stderr_text.contains("osc: service unavailable"));
+    drop(held_udp);
+
+    // REPL loop over an in-memory reader runs to EOF with Success.
+    let repl_args = ReplArgs {
+        file: None,
+        sample_rate: 48_000,
+        buffer_size: 128,
+        cps: 0.5,
+        headless_repl: true,
+        recovery_mode: RecoveryMode::ResumeLastGood,
+    };
+    let mut writer: Vec<u8> = Vec::new();
+    let repl = run_repl_loop(
+        &repl_args,
+        &mut std::io::Cursor::new(b"hush\nquit\n".as_slice()),
+        &mut writer,
+    );
+    assert_eq!(repl.exit_code, SilverWaveExitCode::Success);
+    assert!(String::from_utf8_lossy(&writer).contains("hushed"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ----------------------------------------------------------------------------
+// Plugin-bundler: format selection creates only the requested bundle tree,
+// unknown formats are a UsageError, blocked output paths are IoError, and
+// an HTTP+MCP bind conflict reports ServiceUnavailable.
+// ----------------------------------------------------------------------------
+#[test]
+fn plugin_bundler_format_selection_and_mcp_http_unavailable() {
+    let root = std::env::temp_dir().join(format!("sw-bundler-cov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let global = GlobalOptions::default();
+    let bundler = |format: &str, out_dir: PathBuf| {
+        execute_cli_subcommand(
+            &global,
+            Subcommand::PluginBundler(PluginBundlerArgs {
+                format: format.to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                release: true,
+                out_dir,
+                install_user: false,
+                sign_identity: None,
+                validate: true,
+            }),
+        )
+    };
+
+    let vst3_out = root.join("vst3-only");
+    let vst3 = bundler("vst3", vst3_out.clone());
+    assert_eq!(vst3.exit_code, SilverWaveExitCode::Success, "{vst3:?}");
+    assert!(vst3.stdout_text.contains("SilverWave.vst3"));
+    assert!(!vst3.stdout_text.contains("SilverWave.clap"));
+    assert!(
+        vst3_out
+            .join("SilverWave.vst3/Contents/Resources/moduleinfo.json")
+            .is_file()
+    );
+    assert!(!vst3_out.join("SilverWave.clap").exists());
+
+    let clap_out = root.join("clap-only");
+    let clap = bundler("clap", clap_out.clone());
+    assert_eq!(clap.exit_code, SilverWaveExitCode::Success, "{clap:?}");
+    assert!(clap_out.join("SilverWave.clap").is_dir());
+    assert!(!clap_out.join("SilverWave.vst3").exists());
+
+    let bad_format = bundler("ladspa", root.join("bad"));
+    assert_eq!(bad_format.exit_code, SilverWaveExitCode::UsageError);
+
+    let blocker = root.join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    let io_error = bundler("all", blocker.join("out"));
+    assert_eq!(
+        io_error.exit_code,
+        SilverWaveExitCode::IoError,
+        "{io_error:?}"
+    );
+
+    // The http+sse MCP transport is live: a bind conflict must surface as
+    // ServiceUnavailable rather than blocking forever in serve_http_sse.
+    let held_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr: std::net::SocketAddr = held_tcp.local_addr().unwrap();
+    let http_mcp = execute_cli_subcommand(
+        &global,
+        Subcommand::Mcp(silverwave_mcp::McpCliArgs {
+            transport: silverwave_mcp::McpTransportMode::HttpSse {
+                endpoint_path: "/mcp".to_string(),
+                bearer_token: None,
+                allowed_origins: vec![],
+            },
+            bind: held_addr,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(http_mcp.exit_code, SilverWaveExitCode::ServiceUnavailable);
+    assert!(http_mcp.stderr_text.contains("mcp: service unavailable"));
+    drop(held_tcp);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ----------------------------------------------------------------------------
+// Supervisor edges: watchdog boundary conditions, note/channel masking,
+// empty emergency blocks, and an empty autosave buffer flush.
+// ----------------------------------------------------------------------------
+#[test]
+fn supervisor_watchdog_boundaries_and_masking_edges() {
+    let mut sup = LivePerformanceSupervisor::new(50, RecoveryMode::ResumeLastGood);
+    sup.control_block
+        .worker_heartbeat_ns
+        .store(1_000_000, Ordering::SeqCst);
+    // Exactly at the timeout boundary the worker is still Healthy.
+    assert_eq!(
+        sup.poll_watchdog(1_000_000 + 50 * 1_000_000),
+        SupervisorAction::Healthy
+    );
+    // One nanosecond past the boundary triggers recovery.
+    assert_eq!(
+        sup.poll_watchdog(1_000_000 + 50 * 1_000_000 + 1),
+        SupervisorAction::TriggerEmergencyRecovery
+    );
+    // Exhausted retries flip the stale-heartbeat verdict.
+    sup.restarts_in_current_window = sup.max_restarts_per_minute;
+    assert_eq!(
+        sup.poll_watchdog(200_000_000),
+        SupervisorAction::ExhaustedRetriesMuteStandby
+    );
+
+    // Channel and note are masked into the 16x128 bitset.
+    let notes = ActiveNoteBitset::new();
+    notes.note_on(16, 60);
+    assert!(notes.is_note_active(0, 60));
+    notes.note_on(0, 188); // 188 & 0x7F == 60
+    assert!(notes.is_note_active(0, 60));
+    notes.note_off(0, 60);
+    assert!(!notes.is_note_active(0, 60));
+
+    // Emergency block handling tolerates zero channels, and clearing the
+    // feedback buffers zeroes the delay memory.
+    let interlock = RtAudioSafetyInterlock::new();
+    interlock.trigger_emergency_mute();
+    interlock.process_emergency_block(&mut []);
+    let mut mutable = RtAudioSafetyInterlock::new();
+    mutable.clear_feedback_buffers();
+    assert!(mutable.feedback_delay_memory.iter().all(|v| *v == 0.0));
+
+    // An empty unsaved buffer still flushes a (zero-byte) .swave autosave.
+    let dir = std::env::temp_dir().join(format!("sw-cov-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let saver = PreallocatedSessionAutosaver::new();
+    let (swave, crash, manifest) = saver
+        .flush_crash_snapshot_to_disk("empty crash", &dir, 31337, RecoveryMode::MuteStandby)
+        .unwrap();
+    assert_eq!(std::fs::read(&swave).unwrap().len(), 0);
+    assert!(crash.exists());
+    assert_eq!(manifest.recovery_action, RecoveryMode::MuteStandby);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -141,12 +141,14 @@ fn engine_synth_voice_kind_arms_render_audio() {
         level: 1.0,
         feedback: 0.5,
         waveform: Waveform::Sine,
+        ..FmOpParams::default()
     };
     ev.fm_ops[2] = FmOpParams {
         ratio: 3.0,
         level: 0.0,
         feedback: 0.0,
         waveform: Waveform::Sine,
+        ..FmOpParams::default()
     };
     ev.fm_matrix[2][0] = 2.0; // src > dst reads `prev_outputs`
     ev.fm_matrix[0][1] = 1.5; // src < dst reads `current_out`
@@ -838,7 +840,10 @@ fn modulation_index_bus_table_and_evaluator() {
         stream_id: 1,
         param: ModulatableParam::Pan,
     };
-    let bus_b = ControlBusId::NamedSharedBus { bus_index: 3 };
+    let bus_b = ControlBusId::NamedSharedBus {
+        bus_index: 3,
+        param: ModulatableParam::Gain,
+    };
     eval.register_lane(bus_a, ModulationRate::ControlRateSubBlock, sine());
     eval.register_lane(bus_b, ModulationRate::AudioRateSampleExact, sine());
 
@@ -1128,12 +1133,14 @@ fn synths_polyblep_noise_fm_zzfx_karplus_edges() {
         level: 1.0,
         feedback: 0.5,
         waveform: Waveform::Sine,
+        ..FmOpParams::default()
     };
     ops[2] = FmOpParams {
         ratio: 3.0,
         level: 0.0,
         feedback: 0.0,
         waveform: Waveform::Sine,
+        ..FmOpParams::default()
     };
     let mut matrix = [[0.0f32; 8]; 8];
     matrix[2][0] = 2.0;

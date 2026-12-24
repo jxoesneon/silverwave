@@ -317,19 +317,60 @@ pub struct CrashRecoveryManifest {
     pub recovery_action: RecoveryMode,
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl CrashRecoveryManifest {
-    /// Serializes `self` to a deterministic JSON string for `.crash.json` (`06-SPEC` §2.2).
+    /// Serializes `self` to a deterministic JSON string for `.crash.json` (`06-SPEC` A2.2).
     pub fn to_json(&self) -> String {
+        let midi_ports = self
+            .midi_ports_flushed
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(p)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let panic_location = self
+            .panic_location
+            .as_ref()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .unwrap_or_else(|| "null".to_string());
+        let last_good = self
+            .last_known_good_buffer_path
+            .as_ref()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .unwrap_or_else(|| "null".to_string());
+        let recovery_action = match self.recovery_action {
+            RecoveryMode::ResumeLastGood => "resume_last_good",
+            RecoveryMode::MuteStandby => "mute_standby",
+        };
         format!(
-            "{{\"schema_version\":{},\"timestamp_utc\":\"{}\",\"process_id\":{},\"version\":\"{}\",\"panic_message\":{:?},\"cycle_at_panic\":{:.4},\"cps_at_panic\":{:.4},\"unsaved_buffer_path\":\"{}\"}}",
+            "{{\"schema_version\":{},\"timestamp_utc\":\"{}\",\"process_id\":{},\"version\":\"{}\",\"target_triple\":\"{}\",\"panic_message\":\"{}\",\"panic_location\":{},\"cycle_at_panic\":{:.4},\"cps_at_panic\":{:.4},\"unsaved_buffer_path\":\"{}\",\"last_known_good_buffer_path\":{},\"midi_ports_flushed\":[{}],\"recovery_action\":\"{}\"}}",
             self.schema_version,
-            self.timestamp_utc,
+            json_escape(&self.timestamp_utc),
             self.process_id,
-            self.version,
-            self.panic_message,
+            json_escape(&self.version),
+            json_escape(&self.target_triple),
+            json_escape(&self.panic_message),
+            panic_location,
             self.cycle_at_panic,
             self.cps_at_panic,
-            self.unsaved_buffer_path
+            json_escape(&self.unsaved_buffer_path),
+            last_good,
+            midi_ports,
+            recovery_action
         )
     }
 }

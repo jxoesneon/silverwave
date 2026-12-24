@@ -9,4 +9,7 @@ description = "Unified 11-subcommand CLI (repl, daemon, lsp, eval, render, osc, 
 
 [dependencies]
 silverwave-core = { path = "../silverwave-core" }
+silverwave-dsp = { path = "../silverwave-dsp" }
+silverwave-mini = { path = "../silverwave-mini" }
+silverwave-lsp = { path = "../silverwave-lsp" }
 silverwave-mcp = { path = "../silverwave-mcp" }

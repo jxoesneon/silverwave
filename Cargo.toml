@@ -12,6 +12,7 @@ members = [
     "crates/silverwave-mcp",
     "crates/silverwave-plugin",
     "crates/silverwave-cli",
+    "crates/silverwave-desktop",
 ]
 
 [workspace.package]

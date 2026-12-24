@@ -2,14 +2,15 @@
 //! Strudel Stepwise combinators (`step`, `expand`, `pace`, `take_steps`, `drop_steps`, `stepcat`),
 //! and sample-slicing / permutation combinators (`striate`, `chop`, `slice`, `splice`, `randslice`, `scramble`, `shuffle`, `rot`).
 
-use crate::algebra::{PatternFunctor, lift_a2_left};
-use crate::combinators::{fastcat, silence, slowcat, stack};
+use crate::algebra::{PatternFunctor, PatternMonad, lift_a2_left};
+use crate::combinators::{fastcat, silence, slowcat, stack, timecat};
 use crate::pattern::{ControlPattern, Pattern};
-use crate::rational::{Time, TimeExt};
+use crate::rational::{Rational64, Time, TimeExt};
 use crate::signals::time_to_rand_seeded;
 use crate::span::{Hap, TimeSpan};
 use crate::value::{State, Value};
 use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// Exact Bjorklund Euclidean rhythm generator returning a boolean step vector of length `steps`
@@ -45,7 +46,12 @@ impl<T: Clone + Send + Sync + 'static> Pattern<T> {
     }
 
     /// Bjorklund Euclidean rhythm rotated by `rotation` steps (`euclidRot`).
+    /// A negative `steps` delegates to [`Pattern::euclid_legato_rot`], matching
+    /// the reference (`euclid` with negative steps is `euclidLegato`).
     pub fn euclid_rot(&self, pulses: isize, steps: isize, rotation: isize) -> Self {
+        if steps < 0 {
+            return self.euclid_legato_rot(pulses, -steps, rotation);
+        }
         let rhythm = bjorklund(pulses, steps, rotation);
         if rhythm.is_empty() {
             return silence();
@@ -415,4 +421,481 @@ impl SamplePatternOps for ControlPattern {
             out
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stepwise surface round 3: gap/contract/extend/replicate, stack alignment
+// variants, stepalt, stepearly/steplate, shrink/grow lists, step/poly bind,
+// euclid legato, rhythm morph. SilverWave has no `_steps` metadata channel;
+// the `stack_*`/`stepcat` helpers below therefore carry explicit step
+// weights (see `stepcat_weighted`) instead of counting onsets of silence.
+// ---------------------------------------------------------------------------
+
+/// Silence occupying `steps` metrical steps (`gap`): timing is inert — the
+/// step *weight* only matters inside [`stepcat_weighted`] and the `stack_*`
+/// alignment combinators, which pass weights explicitly.
+pub fn gap<T: 'static>(steps: Time) -> Pattern<T> {
+    let _ = steps;
+    silence()
+}
+
+/// `stepcat` with explicit `(step_weight, pattern)` weights: each pattern is
+/// compressed into a cycle segment proportional to its weight. Zero/negative
+/// weights are dropped; all-dropped is silence.
+pub fn stepcat_weighted<T: Clone + 'static>(weighted: Vec<(Time, Pattern<T>)>) -> Pattern<T> {
+    timecat(weighted)
+}
+
+fn steps_time<T: Clone + Send + Sync + 'static>(pat: &Pattern<T>) -> Time {
+    Time::from_integer(pat.intrinsic_steps().max(1) as i64)
+}
+
+impl<T: Clone + Send + Sync + 'static> Pattern<T> {
+    /// Repeats each source cycle `n` times before advancing (`repeatCycles`):
+    /// destination cycle `c` plays source cycle `floor(c / n)`.
+    /// `n <= 0` is silence; `n == 1` is the identity.
+    pub fn repeat_cycles(&self, n: i64) -> Self {
+        if n <= 0 {
+            return silence();
+        }
+        if n == 1 {
+            return self.clone();
+        }
+        let pat = self.clone();
+        Self::new(move |state: &State| {
+            let mut out = Vec::new();
+            for sub in state.span.split_cycles() {
+                let cyc = sub.begin.sam().numer();
+                // Reference: source_cycle = floor(cycle / n), delta = cycle - source.
+                let src = cyc.div_euclid(n);
+                let delta = Time::from_integer(cyc - src);
+                let qspan = sub.shift(-delta);
+                for hap in pat.query(&state.with_span(qspan)) {
+                    out.push(hap.with_span(|s| s.shift(delta)));
+                }
+            }
+            out
+        })
+    }
+
+    /// `extend(factor)`: increases the step count by `factor`. In the
+    /// reference this is `fast(factor).expand(factor)` where `expand` only
+    /// rewrites step metadata; SilverWave's `expand` is `slow`, so the
+    /// literal composition would cancel to the identity. The observable
+    /// step-doubling equivalent (what `stepcat`/`pace` see via
+    /// `intrinsic_steps`) is implemented: `fast(factor)` speeds the whole
+    /// timeline so `factor` times as many steps sound per cycle. (Replaying
+    /// each *source* cycle is [`Pattern::replicate`] instead.) Non-integer
+    /// factors are honoured through `fast`.
+    pub fn extend(&self, factor: Time) -> Self {
+        self.fast(factor)
+    }
+
+    /// `replicate(factor)`: like [`Pattern::extend`], but each *source* cycle
+    /// is repeated `factor` times before advancing (reference:
+    /// `repeatCycles(factor).fast(factor).expand(factor)`, with `expand`
+    /// dropped for the reason given on `extend`). Integer factors only;
+    /// `factor < 1` (after flooring) is silence.
+    pub fn replicate(&self, factor: Time) -> Self {
+        let count = factor.floor_i64();
+        if count < 1 {
+            return silence();
+        }
+        self.repeat_cycles(count).fast(Time::from_integer(count))
+    }
+
+    /// `contract(factor)`: the inverse of `expand` (`slow`), i.e. `fast` —
+    /// presented as "compress the step size" so `expand(f).contract(f)` is
+    /// the identity. (Reference `contract` divides step metadata only.)
+    pub fn contract(&self, factor: Time) -> Self {
+        self.fast(factor)
+    }
+
+    /// `stepearly(t)`: nudges by `t` intrinsic steps. Faithful to the
+    /// reference code, which defines it as `_late(t / steps)` — moving events
+    /// *later* in time (the name is retained for parity; see
+    /// [`Pattern::steplate`]). A pattern with no onsets is unchanged.
+    pub fn stepearly(&self, steps: Time) -> Self {
+        let intrinsic = steps_time(self);
+        self.late(steps / intrinsic)
+    }
+
+    /// `steplate(t)`: the reference's `_stepearly(-t)`, i.e. an *early*
+    /// shift by `t` intrinsic steps (see [`Pattern::stepearly`]).
+    pub fn steplate(&self, steps: Time) -> Self {
+        let intrinsic = steps_time(self);
+        self.early(steps / intrinsic)
+    }
+
+    /// Zoom ranges for `shrinklist`/`growlist` (`shrinklist(amount)`):
+    /// a positive `amount` progressively drops steps from the start
+    /// (`[s, 1)` windows), a negative amount from the end (`[0, e)` windows),
+    /// advancing one step per range. Zero amount is `[self]`.
+    pub fn shrinklist_n(&self, amount: Time, times: i64) -> Vec<Self> {
+        if amount == Time::zero() || times <= 0 {
+            return vec![self.clone()];
+        }
+        let steps = steps_time(self);
+        let seg = amount.abs() / steps;
+        let mut ranges: Vec<Self> = Vec::new();
+        for i in 0..times {
+            let off = seg * Time::from_integer(i);
+            if amount > Time::zero() {
+                if off >= Time::one() {
+                    break;
+                }
+                ranges.push(self.zoom(off, Time::one()));
+            } else {
+                let end = Time::one() - off;
+                if end <= Time::zero() {
+                    break;
+                }
+                ranges.push(self.zoom(Time::zero(), end));
+            }
+        }
+        if ranges.is_empty() {
+            vec![self.clone()]
+        } else {
+            ranges
+        }
+    }
+
+    /// `shrinklist(amount)`: [`Pattern::shrinklist_n`] with `times` equal to
+    /// the intrinsic step count.
+    pub fn shrinklist(&self, amount: Time) -> Vec<Self> {
+        let times = self.intrinsic_steps().max(1) as i64;
+        self.shrinklist_n(amount, times)
+    }
+
+    /// `growlist(amount)`: the reversed [`Pattern::shrinklist`].
+    pub fn growlist(&self, amount: Time) -> Vec<Self> {
+        let mut list = self.shrinklist(amount);
+        list.reverse();
+        list
+    }
+
+    /// `shrink(amount)`: `stepcat` of [`Pattern::shrinklist`] — progressively
+    /// shorter suffixes of the pattern concatenated stepwise.
+    pub fn shrink(&self, amount: Time) -> Self {
+        stepcat(self.shrinklist(amount))
+    }
+
+    /// `grow(amount)`: `stepcat` of the reversed negative-amount shrinklist
+    /// (progressively longer prefixes, as in the reference `grow`).
+    pub fn grow(&self, amount: Time) -> Self {
+        let mut list = self.shrinklist(-amount);
+        list.reverse();
+        stepcat(list)
+    }
+
+    /// `stepBind(f)`: maps `f` over values and flattens stepwise — one full
+    /// cycle of each inner pattern is squeezed into the outer hap's span
+    /// (the SilverWave observable equivalent of the reference `stepJoin`
+    /// retiming over an `intrinsic_steps`-weighted cycle).
+    pub fn step_bind<U, F>(&self, f: F) -> Pattern<U>
+    where
+        U: Clone + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+    {
+        let pat = self.clone();
+        Pattern::new(move |state: &State| {
+            let mut out = Vec::new();
+            for outer in pat.query(state) {
+                let w = outer.whole_or_part();
+                let dur = w.duration();
+                if dur <= Time::zero() {
+                    continue;
+                }
+                let unit = TimeSpan {
+                    begin: Time::zero(),
+                    end: Time::one(),
+                };
+                let inner = f(&outer.value);
+                for ih in inner.query(&state.with_span(unit)) {
+                    let map_span = |s: TimeSpan| TimeSpan {
+                        begin: w.begin + s.begin * dur,
+                        end: w.begin + s.end * dur,
+                    };
+                    let mapped_part = map_span(ih.part);
+                    if let Some(part) = outer.part.intersection(mapped_part) {
+                        out.push(Hap {
+                            whole: ih.whole.map(map_span),
+                            part,
+                            value: ih.value.clone(),
+                            context: outer.context.combine(&ih.context),
+                        });
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// `polyBind(f)`: each inner pattern is extended (`fast`) by the ratio of
+    /// outer to inner step counts, then flattened with outer structure
+    /// (`polyJoin` in the reference).
+    pub fn poly_bind<U, F>(&self, f: F) -> Pattern<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+    {
+        let outer_steps = steps_time(self);
+        let nested = self.fmap(move |v| {
+            let inner = f(v);
+            let inner_steps = steps_time(&inner);
+            inner.fast(outer_steps / inner_steps)
+        });
+        <Pattern<U> as PatternMonad<U>>::outer_join(&nested)
+    }
+
+    /// `euclidLegato(pulses, steps)`: Euclidean onsets with each pulse held
+    /// until the next onset (no gaps), via `_euclid(pulses, -steps, 0)`.
+    /// `steps <= 0` or `pulses <= 0` is silence.
+    pub fn euclid_legato(&self, pulses: isize, steps: isize) -> Self {
+        self.euclid_legato_rot(pulses, steps, 0)
+    }
+
+    /// `euclidLegatoRot(pulses, steps, rotation)`: [`Pattern::euclid_legato`]
+    /// with the whole legato rhythm shifted by `rotation` steps (applied as a
+    /// `late` offset of `(first_onset + rotation) / steps`, as in the
+    /// reference `gapless` construction).
+    pub fn euclid_legato_rot(&self, pulses: isize, steps: isize, rotation: isize) -> Self {
+        if steps <= 0 || pulses <= 0 {
+            return silence();
+        }
+        let rhythm = bjorklund(pulses, steps, 0);
+        let Some(first) = rhythm.iter().position(|&hit| hit) else {
+            return silence();
+        };
+        let mut rotated = rhythm.clone();
+        rotated.rotate_left(first);
+        let mut onsets: Vec<i64> = rotated
+            .iter()
+            .enumerate()
+            .filter(|entry| *entry.1)
+            .map(|(i, _)| i as i64)
+            .collect();
+        if onsets.is_empty() {
+            return silence();
+        }
+        onsets.push(steps as i64);
+        let mut weighted: Vec<(Time, Self)> = Vec::new();
+        for w in onsets.windows(2) {
+            let len = w[1] - w[0];
+            if len > 0 {
+                weighted.push((Time::from_integer(len), self.clone()));
+            }
+        }
+        let offset = Time::new_const(first as i64 + rotation as i64, steps as i64);
+        timecat(weighted).late(offset)
+    }
+}
+
+/// Free-form `stepBind`: see [`Pattern::step_bind`].
+pub fn step_bind<T, U, F>(pat: &Pattern<T>, f: F) -> Pattern<U>
+where
+    T: Clone + Send + Sync + 'static,
+    U: Clone + 'static,
+    F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+{
+    pat.step_bind(f)
+}
+
+/// Free-form `polyBind`: see [`Pattern::poly_bind`].
+pub fn poly_bind<T, U, F>(pat: &Pattern<T>, f: F) -> Pattern<U>
+where
+    T: Clone + Send + Sync + 'static,
+    U: Clone + Send + Sync + 'static,
+    F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+{
+    pat.poly_bind(f)
+}
+
+/// `pm` alias for [`polymeter`] (reference stepwise synonym).
+pub fn pm<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    polymeter(patterns, None)
+}
+
+fn max_steps<T: Clone + Send + Sync + 'static>(pats: &[Pattern<T>]) -> Time {
+    pats.iter().map(steps_time).fold(Time::zero(), Time::max)
+}
+
+/// Left-aligns patterns stepwise, padding shorter ones with trailing silence
+/// (`stackLeft`); step weights are the patterns' intrinsic step counts.
+pub fn stack_left<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    if patterns.is_empty() {
+        return silence();
+    }
+    if patterns.len() == 1 {
+        return patterns.into_iter().next().unwrap_or_else(silence);
+    }
+    let max = max_steps(&patterns);
+    let padded: Vec<Pattern<T>> = patterns
+        .into_iter()
+        .map(|pat| {
+            let s = steps_time(&pat);
+            if s == max {
+                pat
+            } else {
+                stepcat_weighted(vec![(s, pat), (max - s, silence())])
+            }
+        })
+        .collect();
+    stack(padded)
+}
+
+/// Right-aligns patterns stepwise (`stackRight`); see [`stack_left`].
+pub fn stack_right<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    if patterns.is_empty() {
+        return silence();
+    }
+    if patterns.len() == 1 {
+        return patterns.into_iter().next().unwrap_or_else(silence);
+    }
+    let max = max_steps(&patterns);
+    let padded: Vec<Pattern<T>> = patterns
+        .into_iter()
+        .map(|pat| {
+            let s = steps_time(&pat);
+            if s == max {
+                pat
+            } else {
+                stepcat_weighted(vec![(max - s, silence()), (s, pat)])
+            }
+        })
+        .collect();
+    stack(padded)
+}
+
+/// Centre-aligns patterns stepwise (`stackCenter`, `stackCentre`): trailing
+/// and leading silence split the step deficit in two (fractional halves are
+/// kept exact as rational weights).
+pub fn stack_center<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    if patterns.is_empty() {
+        return silence();
+    }
+    if patterns.len() == 1 {
+        return patterns.into_iter().next().unwrap_or_else(silence);
+    }
+    let max = max_steps(&patterns);
+    let two = Time::from_integer(2);
+    let padded: Vec<Pattern<T>> = patterns
+        .into_iter()
+        .map(|pat| {
+            let s = steps_time(&pat);
+            if s == max {
+                pat
+            } else {
+                let half = (max - s) / two;
+                stepcat_weighted(vec![
+                    (half, silence()),
+                    (s, pat),
+                    (max - s - half, silence()),
+                ])
+            }
+        })
+        .collect();
+    stack(padded)
+}
+
+/// Alias for [`stack_center`] (reference `stackCentre` synonym).
+pub fn stack_centre<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    stack_center(patterns)
+}
+
+/// Repeats shorter patterns stepwise to the maximum step count (`stackRepeat`):
+/// every pattern is paced to `max_steps` and stacked.
+pub fn stack_repeat<T: Clone + Send + Sync + 'static>(patterns: Vec<Pattern<T>>) -> Pattern<T> {
+    if patterns.is_empty() {
+        return silence();
+    }
+    let max = max_steps(&patterns);
+    stack(patterns.into_iter().map(|p| p.step(max)).collect())
+}
+
+/// Conditional stacking by name (`stackBy`): `"left"`, `"right"`, `"centre"`/
+/// `"center"`, `"repeat"`, or `"expand"` (= plain [`stack`]); unknown names
+/// fall back to `expand` (plain stacking), matching the reference's lookup.
+pub fn stack_by<T: Clone + Send + Sync + 'static>(
+    by: &str,
+    patterns: Vec<Pattern<T>>,
+) -> Pattern<T> {
+    match by.trim().to_ascii_lowercase().as_str() {
+        "left" => stack_left(patterns),
+        "right" => stack_right(patterns),
+        "centre" | "center" => stack_center(patterns),
+        "repeat" => stack_repeat(patterns),
+        _ => stack(patterns),
+    }
+}
+
+/// Stepwise alternation (`stepalt`): each group is a list of alternatives;
+/// over `lcm(group lengths)` cycles the selections rotate (group-major within
+/// each cycle), and the chosen patterns are `stepcat`-concatenated. Empty
+/// groups contribute nothing; all-empty input is silence.
+pub fn stepalt<T: Clone + Send + Sync + 'static>(groups: Vec<Vec<Pattern<T>>>) -> Pattern<T> {
+    let active: Vec<Vec<Pattern<T>>> = groups.into_iter().filter(|g| !g.is_empty()).collect();
+    if active.is_empty() {
+        return silence();
+    }
+    let cycles = active
+        .iter()
+        .map(|g| g.len() as i64)
+        .fold(1i64, crate::value::lcm_i64);
+    let mut weighted: Vec<(Time, Pattern<T>)> = Vec::new();
+    for cycle in 0..cycles {
+        for group in &active {
+            let idx = cycle.rem_euclid(group.len() as i64) as usize;
+            let pat = group[idx].clone();
+            weighted.push((steps_time(&pat), pat));
+        }
+    }
+    stepcat_weighted(weighted)
+}
+
+/// Binary-rhythm morph (`_morph`): morphs between two `0/1` rhythms by
+/// fraction `by` (`0` = `from`, `1` = `to`, clamped). Onsets of `to` are
+/// paired positionally with onsets of `from`; each resulting onset is a
+/// `1/ from.len()`-wide true hap at the interpolated position within the
+/// cycle. Empty `from` is silence.
+pub fn morph_rhythm(from: &[bool], to: &[bool], by: f64) -> Pattern<bool> {
+    if from.is_empty() {
+        return silence();
+    }
+    let t = by.clamp(0.0, 1.0);
+    let dur = Rational64::new_const(1, from.len() as i64);
+    let pos_of = |list: &[bool]| -> Vec<f64> {
+        list.iter()
+            .enumerate()
+            .filter(|entry| *entry.1)
+            .map(|(i, _)| i as f64 / list.len() as f64)
+            .collect()
+    };
+    let from_pos = pos_of(from);
+    let to_pos = pos_of(to);
+    let mut arcs: Vec<(f64, f64)> = Vec::new();
+    for (pa, pb) in from_pos.iter().zip(to_pos.iter()) {
+        let b = pa + t * (pb - pa);
+        arcs.push((b, b + dur.to_f64()));
+    }
+    Pattern::new(move |state: &State| {
+        let mut out = Vec::new();
+        for sub in state.span.split_cycles() {
+            let cyc = sub.begin.sam();
+            for &(bf, ef) in &arcs {
+                let b = cyc + Time::from_f64_approx(bf, 1_000_000).unwrap_or_default();
+                let e = cyc + Time::from_f64_approx(ef, 1_000_000).unwrap_or(Time::one());
+                let whole = TimeSpan { begin: b, end: e };
+                if let Some(part) = sub.intersection(whole) {
+                    out.push(Hap::discrete(
+                        whole,
+                        part,
+                        true,
+                        crate::span::Context::empty(),
+                    ));
+                }
+            }
+        }
+        out
+    })
 }

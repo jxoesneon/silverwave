@@ -1,0 +1,52 @@
+[package]
+name = "silverwave-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native desktop GUI for SilverWave built on Martensite (10-SPEC-GUI-MARTENSITE M1-M4)."
+
+[features]
+default = ["audio"]
+audio = ["dep:cpal"]
+
+[lib]
+name = "silverwave_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "silverwave-desktop"
+path = "src/main.rs"
+
+[dependencies]
+# `vello` is REQUIRED for the GPU path: the facade's default features are
+# empty, and without `martensite-wgpu/vello` the orchestrator compiles out
+# the Vello dispatch and presents empty (black) frames in GPU mode.
+martensite = { version = "0.22.0", features = ["vello", "dev-channel"] }
+log = "0.4"
+# Hand-rolled winit host (app.rs): block_on for GpuContext::for_surface,
+# the vendored AccessKit winit adapter, and JSON signal adapters for
+# the dev session. Versions mirror the martensite 0.22 workspace.
+pollster = "1.0"
+accesskit = "0.25"
+accesskit_winit = { package = "martensite-accesskit-winit", version = "0.22.0" }
+serde = "1.0"
+serde_json = "1.0"
+# Pin: martensite-window 0.22.0 depends on winit ^0.31.0-beta.3, but beta.5
+# changed RequestError conversions and breaks its build. Exact pin keeps
+# the resolver on the tested beta.3.
+winit = "=0.31.0-beta.3"
+glam = "0.33"
+kurbo = "0.13"
+silverwave-core = { path = "../silverwave-core" }
+# Live-input hub fed from winit pointer/keyboard events (app.rs).
+silverwave-io = { path = "../silverwave-io" }
+silverwave-gui = { path = "../silverwave-gui" }
+silverwave-mini = { path = "../silverwave-mini" }
+silverwave-dsp = { path = "../silverwave-dsp" }
+silverwave-viz = { path = "../silverwave-viz" }
+silverwave-mcp = { path = "../silverwave-mcp" }
+cpal = { version = "0.15", optional = true }
+
+[dev-dependencies]

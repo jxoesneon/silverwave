@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::repl::{is_masked, masked_ranges};
 use crate::span_map::{ByteSpan, SpanMap, SpanMapper, TextEdit, Utf16Span};
 use silverwave_viz::RgbaColor;
 use std::collections::BTreeMap;
@@ -84,10 +85,16 @@ impl WidgetRegistry {
         let needle = "slider(";
         let mut search_from = 0usize;
         let mut next_id: WidgetId = 1;
+        // `slider(` occurrences inside strings/comments are not widgets.
+        let ranges = masked_ranges(source);
 
         while let Some(rel_idx) = source[search_from..].find(needle) {
             let call_start = search_from + rel_idx;
             let args_start = call_start + needle.len();
+            if is_masked(&ranges, call_start) {
+                search_from = args_start;
+                continue;
+            }
             if let Some(rel_close) = source[args_start..].find(')') {
                 let call_end = args_start + rel_close + 1;
                 let inside = &source[args_start..(args_start + rel_close)];

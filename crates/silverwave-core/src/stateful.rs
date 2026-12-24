@@ -24,6 +24,12 @@ pub trait CycleStateCheckpointer<S: Clone + Send + Sync + 'static>: Send + Sync 
     fn state_at_cycle(&self, cycle_index: i64, step_fn: &dyn Fn(i64, &S) -> S) -> S;
 
     /// Resets state checkpoints to `initial_state` at `at_cycle`.
+    ///
+    /// Implementations that cache checkpoints may drop entries at or after
+    /// `at_cycle` here. Implementations that recompute state purely from
+    /// their constructor arguments on every `state_at_cycle` call hold no
+    /// cache to invalidate and may treat this as a no-op; see
+    /// `LruCycleStateCheckpointer` for that case.
     fn reset_state(&self, initial_state: S, at_cycle: i64);
 }
 
@@ -66,7 +72,17 @@ impl<S: Clone + Send + Sync + 'static> CycleStateCheckpointer<S> for LruCycleSta
         cur
     }
 
-    fn reset_state(&self, _initial_state: S, _at_cycle: i64) {}
+    fn reset_state(&self, _initial_state: S, _at_cycle: i64) {
+        // Intentional no-op: this checkpointer keeps no persistent cache.
+        // `state_at_cycle` recomputes the fold from
+        // `(initial_state, origin_cycle)` deterministically on every call
+        // (its checkpoint map is call-local), so there is no stale
+        // checkpoint to invalidate. The crate is `#![no_std]` with
+        // `#![forbid(unsafe_code)]`, so the immutable fields cannot gain
+        // interior mutability without a lock type `alloc` does not provide;
+        // callers needing resettable checkpoints should supply their own
+        // `CycleStateCheckpointer` implementation.
+    }
 }
 
 /// Epoch-checkpointed stateful pattern (`PP-03`) enabling `.accum()`, `.markov()`, and `.lsystem()`.
@@ -117,6 +133,11 @@ impl<S: Clone + Send + Sync + 'static, T: Clone + Send + Sync + 'static> Statefu
     }
 
     /// Resets the checkpointer state at `at_cycle`.
+    ///
+    /// For the built-in `LruCycleStateCheckpointer` used by `new`, emission
+    /// is unchanged: that checkpointer recomputes state purely from its
+    /// initial value on every query. Custom checkpointers may use this to
+    /// drop cached checkpoints.
     pub fn reset(&self, init: S, at_cycle: i64) {
         self.checkpointer.reset_state(init, at_cycle);
     }

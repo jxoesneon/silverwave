@@ -286,7 +286,15 @@ impl CoPerformanceBridge for CoPerformanceSessionHub {
                 ),
             ));
         }
-        for edit in edits {
+        let mut ordered = edits;
+        ordered.sort_by(|a, b| {
+            b.byte_range
+                .start
+                .cmp(&a.byte_range.start)
+                .then(b.byte_range.end.cmp(&a.byte_range.end))
+        });
+        let mut prev_start: Option<usize> = None;
+        for edit in &ordered {
             if edit.byte_range.end > self.buffer_code.len()
                 || edit.byte_range.start > edit.byte_range.end
             {
@@ -295,6 +303,17 @@ impl CoPerformanceBridge for CoPerformanceSessionHub {
                     "Surgical edit span out of bounds",
                 ));
             }
+            if let Some(ps) = prev_start
+                && edit.byte_range.end > ps
+            {
+                return Err(McpProtocolError::new(
+                    ERR_WIDGET_NOT_FOUND,
+                    "Overlapping surgical edits are not supported in one revision",
+                ));
+            }
+            prev_start = Some(edit.byte_range.start);
+        }
+        for edit in ordered {
             let old_len = edit.byte_range.end - edit.byte_range.start;
             let new_len = edit.replacement_text.len();
             let delta = new_len as isize - old_len as isize;
@@ -305,6 +324,9 @@ impl CoPerformanceBridge for CoPerformanceSessionHub {
                     cursor.cursor_byte = (cursor.cursor_byte as isize + delta).max(0) as usize;
                     cursor.selection_end_byte =
                         (cursor.selection_end_byte as isize + delta).max(0) as usize;
+                } else if cursor.cursor_byte > edit.byte_range.start {
+                    cursor.cursor_byte = edit.byte_range.start + new_len;
+                    cursor.selection_end_byte = cursor.cursor_byte;
                 }
             }
         }

@@ -324,6 +324,8 @@ fn test_spiral_edge_branches() {
     inactive_colored.post_transform_color = Some(RgbaColor::new(7, 8, 9, 255));
     let opts_ci = SpiralOptions {
         colorize_inactive: true,
+        // Exact-color assertion: opt out of the (now real) distance fade.
+        fade: false,
         ..SpiralOptions::default()
     };
     let cmds_i = SilverWaveSpiral::render_spiral(&[inactive_colored], 0.25, &opts_ci, &vp);
@@ -338,6 +340,7 @@ fn test_spiral_edge_branches() {
     let gutter = RgbaColor::new(4, 5, 6, 255);
     let opts_plain = SpiralOptions {
         inactive_color: Some(gutter),
+        fade: false,
         ..SpiralOptions::default()
     };
     let cmds_p = SilverWaveSpiral::render_spiral(&[plain_inactive], 0.25, &opts_plain, &vp);

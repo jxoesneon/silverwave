@@ -4,15 +4,17 @@
 use crate::ast::TPat;
 use crate::diagnostics::{ParseError, RichCompilerDiagnostic};
 use crate::parser::{FromMiniAtom, MiniParser};
-use crate::span::{ByteSpan, SourceOrigin};
-use alloc::string::String;
+use crate::span::{ByteSpan, MAX_LSYSTEM_EXPANDED_TOKENS, SourceOrigin};
+use alloc::string::{String, ToString};
 use alloc::sync::Arc as StdArc;
 use alloc::vec::Vec;
+use core::str::FromStr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use silverwave_core::{
-    Context, Hap, NoteValue, Pattern, PatternFunctor, PatternMonad, Rational, State, Time,
-    TimeSpan, Value, choose_cycles, fastcat, parse_chord_symbol, polymeter, pure, silence, slowcat,
-    stack, time_to_rand_seeded, timecat,
+    Context, Hap, NoteValue, Pattern, PatternFunctor, PatternMonad, Rational, State,
+    StatefulPattern, Time, TimeSpan, Value, arrange, asap, choose_cycles, fastcat, lsystem_expand,
+    markov_pattern, once, parse_chord_symbol, polymeter, pure, silence, slowcat, stack,
+    time_to_rand_seeded, timecat,
 };
 
 /// Trait enabling target value types `T` to receive sample index (`:n`), state variable (`^var`),
@@ -417,6 +419,88 @@ fn compile_mondo_call<T: MiniTarget>(
         "fastcat" | "seq" => {
             fastcat(args.iter().map(|a| compile_tpat(a, origin)).collect()).with_loc(loc)
         }
+        // `(once pat)`: core `once(pat, now)` at compile-time `now = 0`
+        // quantizes to the next cycle boundary, which at 0 is cycle 0
+        // itself, so `pat` plays for exactly `[0, 1)` then silence.
+        "once" if !args.is_empty() => {
+            let inner = compile_tpat(&args[0], origin);
+            once(&inner, Time::zero()).with_loc(loc)
+        }
+        // `(asap pat)`: core `asap(pat, now)` at `now = 0` plays `pat` for
+        // exactly `[0, 1)`. At compile time there is no fractional `now`
+        // to express, so textual `asap` is identical to textual `once`;
+        // the two names are kept distinct for source compatibility.
+        "asap" if !args.is_empty() => {
+            let inner = compile_tpat(&args[0], origin);
+            asap(&inner, Time::zero()).with_loc(loc)
+        }
+        // `(arrange dur1 pat1 dur2 pat2 ...)`: flat duration/pattern pairs
+        // mirroring core `arrange(Vec<(Time, Pattern<T>)>)`. Durations are
+        // atom texts parsed as rationals (in practice the integer/decimal
+        // atom texts the mini tokeniser delivers, e.g. `2`, `0.5`; a `1/2`
+        // token is not delivered as a single atom). Pairs with a
+        // non-numeric or `<= 0` duration are skipped (core `arrange`
+        // likewise filters `<= 0` sections); a trailing unpaired argument
+        // is ignored. No valid pairs yields silence via core `arrange`.
+        "arrange" => {
+            let mut sections: Vec<(Time, Pattern<T>)> = Vec::new();
+            for pair in args.chunks(2) {
+                if pair.len() < 2 {
+                    break;
+                }
+                if let Some(dur) = mondo_atom_time(&pair[0])
+                    && dur > Time::zero()
+                {
+                    sections.push((dur, compile_tpat(&pair[1], origin)));
+                }
+            }
+            arrange(sections).with_loc(loc)
+        }
+        // `(table pat1 pat2 ...)`: deliberately NOT implemented as a mondo
+        // arm. Core `table` is not slowcat: it is the ControlPattern M8
+        // sub-table method `table(tick_rate, sub_pattern)` attached to a
+        // base pattern, and generic mondo compilation has no base pattern
+        // or `ControlMap` value type (`MiniTarget` has no `ControlMap`
+        // impl). Aliasing `slowcat` here would silently misrepresent that
+        // composable method, so the recognized name yields silence rather
+        // than the unknown-function `fastcat` fallback. The faithful
+        // textual form is the chain `.table(rate, key, v0, v1, ...)` (see
+        // `transpiler::apply_chain_method`).
+        "table" => silence(),
+        // `(markov initial steps w00 w01 w10 w11 ...)`: flat form of core
+        // `markov_pattern(initial_state, steps_per_cycle,
+        // transition_matrix)`; the weights after the first two atoms are
+        // the row-major flattened square matrix (`n * n` weights for `n`
+        // states). Invalid/non-square/empty forms yield silence.
+        "markov" if args.len() >= 3 => mondo_markov(args).with_loc(loc),
+        // `(accum basePat transformName)`: cycle-level cumulative form.
+        // Core `Pattern::accum` takes a per-event `Fn(&S, &T) -> (S, U)`
+        // closure with no time/query access, so whole-pattern transforms
+        // (`rev`/`palindrome`/`degrade`/`undegrade`) cannot be hosted by
+        // it; this arm instead drives core `StatefulPattern` (the machine
+        // `accum` is built on) with the pattern itself as state, applying
+        // the named transform once per cycle: cycle 0 is `basePat` as
+        // written, cycle 1 is `transform(basePat)`, cycle 2 is
+        // `transform(transform(basePat))`, and so on. An unrecognised
+        // transform name leaves `basePat` untouched.
+        "accum" if args.len() >= 2 => {
+            let base = compile_tpat(&args[0], origin);
+            let name = mondo_atom_text(&args[1]).unwrap_or_default();
+            mondo_accum(base, &name).with_loc(loc)
+        }
+        // `(lsystem axiom rules... generations)`: `axiom` is one atom
+        // (e.g. `A` or `AB`), each rule between it and the final atom is
+        // an `X=Y` atom (single-char `X`, `=` replacement string `Y`), and
+        // the final atom is the non-negative generation count. Core
+        // `lsystem_expand` returns only the expanded `String` (there is
+        // no map-pattern hook in the core API), so each expanded character
+        // becomes one atom of a `fastcat` sequence, converted to `T` via
+        // `FromMiniAtom` (characters that do not convert are skipped).
+        // Expansion is capped at `MAX_LSYSTEM_EXPANDED_TOKENS` characters.
+        // A trailing map-pattern argument is therefore not supported: it
+        // would be parsed as the generation count and, being
+        // non-numeric, yields silence if present.
+        "lsystem" if args.len() >= 2 => mondo_lsystem(args).with_loc(loc),
         _ => {
             if args.is_empty() {
                 silence()
@@ -424,6 +508,209 @@ fn compile_mondo_call<T: MiniTarget>(
                 fastcat(args.iter().map(|a| compile_tpat(a, origin)).collect()).with_loc(loc)
             }
         }
+    }
+}
+
+/// Renders a constant `TPat::Atom` as its source-like text for the flat
+/// textual mondo constructors (`arrange` durations, `markov` weights,
+/// `accum` transform names, `lsystem` axiom/rules/count). Non-atom
+/// arguments (sequences, stacks, nested calls, ...) return `None`, which
+/// callers treat as an invalid flat argument rather than guessing.
+///
+/// `TPat` atoms are already typed (`String`, `i64`, `f64`, `Rational`,
+/// `Value`, ...), so the text is recovered by downcasting to the concrete
+/// target types `MiniTarget` is implemented for; integers/floats render
+/// via `Display` (the inverse of the parsers that produced them).
+fn mondo_atom_text<T: MiniTarget>(ast: &TPat<T>) -> Option<String> {
+    let TPat::Atom { value, .. } = ast else {
+        return None;
+    };
+    let any = value as &dyn core::any::Any;
+    if let Some(s) = any.downcast_ref::<String>() {
+        return Some(s.clone());
+    }
+    if let Some(v) = any.downcast_ref::<i64>() {
+        return Some(v.to_string());
+    }
+    if let Some(v) = any.downcast_ref::<isize>() {
+        return Some(v.to_string());
+    }
+    if let Some(v) = any.downcast_ref::<usize>() {
+        return Some(v.to_string());
+    }
+    if let Some(v) = any.downcast_ref::<f64>() {
+        return Some(v.to_string());
+    }
+    if let Some(v) = any.downcast_ref::<Rational>() {
+        return Some(v.to_string());
+    }
+    if let Some(v) = any.downcast_ref::<Value>() {
+        return match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Int(i) => Some(i.to_string()),
+            Value::Float(f) => Some(f.to_string()),
+            Value::Rational(r) => Some(r.to_string()),
+            Value::Note(NoteValue::Midi(m)) => Some(m.to_string()),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parses atom text as a rational time (`2`, `0.5`, `1/2`).
+fn mondo_parse_time_text(text: &str) -> Option<Time> {
+    Rational::from_str(text.trim()).ok()
+}
+
+/// Reads a flat mondo duration argument (`arrange` section lengths).
+fn mondo_atom_time<T: MiniTarget>(ast: &TPat<T>) -> Option<Time> {
+    mondo_atom_text(ast).and_then(|t| mondo_parse_time_text(&t))
+}
+
+/// Reads a flat mondo numeric argument as `f64` (via rational parsing of
+/// the atom text, so decimal weights such as `0.5` work).
+fn mondo_atom_f64<T: MiniTarget>(ast: &TPat<T>) -> Option<f64> {
+    mondo_atom_time(ast).map(|r| r.to_f64())
+}
+
+/// Converts source text to a target value `T` through the same
+/// `FromMiniAtom` parsers used for mini-notation atoms.
+fn mondo_t_from_text<T: MiniTarget>(text: &str) -> Option<T> {
+    T::from_mini_atom(text, 0..text.len(), text).ok()
+}
+
+/// Applies a named no-argument whole-pattern transform for textual
+/// `accum`. The supported subset is exactly the transforms that are pure
+/// `Pattern<T> -> Pattern<T>` functions in core; anything else is the
+/// identity so unknown names never invent behaviour.
+fn mondo_apply_named_transform<T: MiniTarget>(pat: &Pattern<T>, name: &str) -> Pattern<T> {
+    match name {
+        "rev" => pat.rev(),
+        "palindrome" => pat.palindrome(),
+        "degrade" => pat.degrade(),
+        "undegrade" => pat.undegrade(),
+        _ => pat.clone(),
+    }
+}
+
+/// Whether `name` is in the textual `accum` transform subset.
+fn mondo_accum_transform_known(name: &str) -> bool {
+    matches!(name, "rev" | "palindrome" | "degrade" | "undegrade")
+}
+
+/// Cycle-level textual `accum` (see the `accum` arm in
+/// `compile_mondo_call`): the compiled pattern itself is the
+/// `StatefulPattern` state and the named transform is the per-cycle step.
+fn mondo_accum<T: MiniTarget>(base: Pattern<T>, name: &str) -> Pattern<T> {
+    if !mondo_accum_transform_known(name) {
+        return base;
+    }
+    let step_name = name.to_string();
+    StatefulPattern::new(
+        base.clone(),
+        move |_cyc, st: &Pattern<T>| mondo_apply_named_transform(st, &step_name),
+        move |_cyc, st: &Pattern<T>, sub: TimeSpan| st.query_arc(sub.begin, sub.end),
+    )
+    .into_pattern()
+}
+
+/// Flat textual `markov` (see the `markov` arm in `compile_mondo_call`):
+/// `markov_pattern(initial, steps, row_major_flattened_square_matrix)`
+/// with each emitted state index converted to `T` via `FromMiniAtom`
+/// (states that do not convert are dropped, yielding silence for target
+/// types that cannot represent decimal indices). Malformed arguments
+/// (missing/non-numeric header, non-square weight count) yield silence.
+fn mondo_markov<T: MiniTarget>(args: &[TPat<T>]) -> Pattern<T> {
+    let Some(initial_text) = mondo_atom_text(&args[0]) else {
+        return silence();
+    };
+    let Some(steps_text) = mondo_atom_text(&args[1]) else {
+        return silence();
+    };
+    let Ok(initial) = initial_text.trim().parse::<usize>() else {
+        return silence();
+    };
+    let Ok(steps) = steps_text.trim().parse::<usize>() else {
+        return silence();
+    };
+    let mut weights: Vec<f64> = Vec::with_capacity(args.len() - 2);
+    for arg in &args[2..] {
+        let Some(w) = mondo_atom_f64(arg) else {
+            return silence();
+        };
+        weights.push(w);
+    }
+    let n = (weights.len() as f64).sqrt() as usize;
+    if n == 0 || n * n != weights.len() {
+        return silence();
+    }
+    let matrix: Vec<Vec<f64>> = weights.chunks(n).map(|row| row.to_vec()).collect();
+    let src = markov_pattern(initial, steps, matrix);
+    Pattern::new(move |state: &State| {
+        src.query(state)
+            .into_iter()
+            .filter_map(|h| {
+                mondo_t_from_text::<T>(&h.value.to_string()).map(|v| Hap {
+                    whole: h.whole,
+                    part: h.part,
+                    value: v,
+                    context: h.context,
+                })
+            })
+            .collect()
+    })
+}
+
+/// Flat textual `lsystem` (see the `lsystem` arm in `compile_mondo_call`).
+/// Expansion proceeds one generation at a time through core
+/// `lsystem_expand` so the result can be capped at
+/// `MAX_LSYSTEM_EXPANDED_TOKENS` characters instead of materialising an
+/// unbounded string; hitting the cap truncates the expansion there.
+fn mondo_lsystem<T: MiniTarget>(args: &[TPat<T>]) -> Pattern<T> {
+    let Some(axiom) = mondo_atom_text(&args[0]) else {
+        return silence();
+    };
+    let Some(gen_text) = mondo_atom_text(&args[args.len() - 1]) else {
+        return silence();
+    };
+    let Ok(generations) = gen_text.trim().parse::<usize>() else {
+        return silence();
+    };
+    let mut rules: Vec<(char, String)> = Vec::new();
+    for rule_arg in &args[1..args.len() - 1] {
+        let Some(text) = mondo_atom_text(rule_arg) else {
+            continue;
+        };
+        let Some((lhs, rhs)) = text.split_once('=') else {
+            continue;
+        };
+        let mut lhs_chars = lhs.chars();
+        let (Some(lhs_ch), None) = (lhs_chars.next(), lhs_chars.next()) else {
+            continue;
+        };
+        rules.push((lhs_ch, rhs.to_string()));
+    }
+    let rule_refs: Vec<(char, &str)> = rules.iter().map(|(c, s)| (*c, s.as_str())).collect();
+    let mut current = axiom;
+    for _ in 0..generations {
+        current = lsystem_expand(&current, &rule_refs, 1);
+        if current.len() > MAX_LSYSTEM_EXPANDED_TOKENS {
+            current = current.chars().take(MAX_LSYSTEM_EXPANDED_TOKENS).collect();
+            break;
+        }
+        if current.is_empty() {
+            break;
+        }
+    }
+    let pats: Vec<Pattern<T>> = current
+        .chars()
+        .filter_map(|ch| mondo_t_from_text::<T>(&ch.to_string()))
+        .map(pure)
+        .collect();
+    if pats.is_empty() {
+        silence()
+    } else {
+        fastcat(pats)
     }
 }
 

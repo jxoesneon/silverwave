@@ -87,7 +87,8 @@ fn test_tier1_protocol_conformance_and_resources_prompts() {
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
         )
         .unwrap();
-    assert!(init_ok.contains("\"count\":42"));
+    assert!(init_ok.contains("\"protocolVersion\""));
+    assert!(init_ok.contains("\"silverwave-mcp\""));
 
     for uri in MCP_RESOURCE_URIS {
         let res_json = srv.read_resource_json(uri).unwrap();

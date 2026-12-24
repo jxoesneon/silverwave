@@ -209,7 +209,11 @@ fn tonal_resolve_dorian_and_fallback_scale_arms() {
         dorian.intervals,
         vec!["1P", "2M", "3m", "4P", "5P", "6M", "7m"]
     );
-    assert!(dorian.pitch_classes.contains(&"Bb".to_string()));
+    // Transposed to D (not a hard-coded C list): D dorian is D E F G A B C.
+    assert_eq!(
+        dorian.pitch_classes,
+        vec!["D", "E", "F", "G", "A", "B", "C"]
+    );
     assert!(dorian.to_json().contains(r#""scale":"dorian""#));
 
     // Catch-all arm: known major and unknown scale names both resolve to major.
@@ -219,10 +223,18 @@ fn tonal_resolve_dorian_and_fallback_scale_arms() {
         major.intervals,
         vec!["1P", "2M", "3M", "4P", "5P", "6M", "7M"]
     );
+    assert_eq!(
+        major.pitch_classes,
+        vec!["G", "A", "B", "C", "D", "E", "F#"]
+    );
 
+    // Locrian is a real mode now, transposed to E: E F G A Bb C D.
     let fallback = TonalTheoryDescriptor::resolve_scale("E:locrian");
     assert_eq!(fallback.scale_name, "locrian");
-    assert_eq!(fallback.pitch_classes[6], "B");
+    assert_eq!(
+        fallback.pitch_classes,
+        vec!["E", "F", "G", "A", "Bb", "C", "D"]
+    );
 
     // No ':' separator defaults to major on the same fallback arm.
     let bare = TonalTheoryDescriptor::resolve_scale("F");

@@ -108,6 +108,23 @@ impl TremoloModulator {
         initial_phase: f32,
         sample_rate: f32,
     ) -> f32 {
+        self.process_skewed(x, rate_hz, depth, shape, initial_phase, 0.5, sample_rate)
+    }
+
+    /// Like [`Self::process`] with the `tremoloskew` duty/peak bend applied
+    /// to Tri/Square shapes (superdough LFO `skew`; neutral `0.5`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_skewed(
+        &mut self,
+        x: f32,
+        rate_hz: f32,
+        depth: f32,
+        shape: LfoShape,
+        initial_phase: f32,
+        skew: f32,
+        sample_rate: f32,
+    ) -> f32 {
         if depth <= 0.0 || rate_hz <= 0.0 {
             return x;
         }
@@ -115,21 +132,149 @@ impl TremoloModulator {
             self.phase = initial_phase.fract();
             self.initialized = true;
         }
-        let lfo = match shape {
-            LfoShape::Sine => 0.5 * (1.0 + (self.phase * TAU).sin()),
-            LfoShape::Tri => 1.0 - 2.0 * (self.phase - 0.5).abs(),
-            LfoShape::Saw => self.phase,
-            LfoShape::Square => {
-                if self.phase < 0.5 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-        };
+        let lfo = crate::modulation::lfo_shape_value_skewed(shape, self.phase, skew);
         self.phase = (self.phase + rate_hz / sample_rate.max(1.0)).fract();
         let d = depth.clamp(0.0, 1.0);
         x * (1.0 - d * (1.0 - lfo))
+    }
+}
+
+/// Voice-local chorus: mono modulated-delay mix (`chorus` control). The
+/// delay time is a fixed `15 ms` base plus `depth_s` of sinusoidal swing at
+/// `rate_hz`; a `2048`-frame circular buffer bounds the delay (clamped to
+/// `< 2048` frames at any sample rate). `mix <= 0.0` bypasses without
+/// advancing state. Mono/voice-local by design (superdough has no chorus
+/// node; SuperDirt's is an orbit effect — here the voice-local equivalent).
+#[derive(Clone, Copy, Debug)]
+pub struct ChorusEffect {
+    buf: [f32; 2048],
+    write_pos: usize,
+    pub lfo_phase: f32,
+}
+
+impl Default for ChorusEffect {
+    fn default() -> Self {
+        Self {
+            buf: [0.0; 2048],
+            write_pos: 0,
+            lfo_phase: 0.0,
+        }
+    }
+}
+
+impl ChorusEffect {
+    /// Processes one sample through the modulated-delay chorus mix.
+    pub fn process(
+        &mut self,
+        x: f32,
+        mix: f32,
+        rate_hz: f32,
+        depth_s: f32,
+        sample_rate: f32,
+    ) -> f32 {
+        let m = sanitize_f32_finite(mix).clamp(0.0, 1.0);
+        if m <= 0.0 {
+            return x;
+        }
+        let sr = sample_rate.max(1.0);
+        let rate = {
+            let r = sanitize_f32_finite(rate_hz);
+            if r > 0.0 { r } else { 0.7 }
+        };
+        let depth = sanitize_f32_finite(depth_s).clamp(0.0, 0.02);
+        let delay_s = (0.015 + depth * (self.lfo_phase * TAU).sin()).clamp(0.001, 0.04);
+        self.lfo_phase = (self.lfo_phase + rate / sr).fract();
+        let frames = (delay_s * sr).clamp(1.0, 2047.0);
+        let read_pos = (self.write_pos as f32 - frames).rem_euclid(2048.0);
+        let i0 = read_pos.floor() as usize % 2048;
+        let frac = read_pos - read_pos.floor();
+        let wet = self.buf[i0] * (1.0 - frac) + self.buf[(i0 + 1) % 2048] * frac;
+        self.buf[self.write_pos] = sanitize_f32_finite(x);
+        self.write_pos = (self.write_pos + 1) % 2048;
+        x * (1.0 - m) + wet * m
+    }
+}
+
+/// SuperDirt `octer` octave-up waveshape: DC-blocked full-wave rectification
+/// mixed under the dry signal. Rectification halves the period of any
+/// periodic input, adding the octave (plus even-harmonic colour); the
+/// one-pole DC estimate keeps the rectified branch centred. `amt <= 0.0`
+/// bypasses without advancing state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OctaveUpEffect {
+    dc_state: f32,
+}
+
+impl OctaveUpEffect {
+    /// Processes one sample through the octave-up mix.
+    pub fn process(&mut self, x: f32, amt: f32) -> f32 {
+        let a = sanitize_f32_finite(amt).clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return x;
+        }
+        let rect = x.abs();
+        self.dc_state += 0.001 * (rect - self.dc_state);
+        let wet = rect - self.dc_state;
+        x * (1.0 - a) + wet * a
+    }
+}
+
+/// Mono transient shaper (`transient`/`transsustain`, superdough
+/// `TransientProcessor` simplified to one channel): fast (`3 ms`) and slow
+/// (`80 ms`) one-pole level followers form a peakiness ratio that boosts or
+/// cuts attack/sustain by up to `18 dB`/`36 dB`, with running makeup gain
+/// and a soft clip. Both amounts `0.0` bypass bit-identically (the reference
+/// soft-clips whenever the node exists; here the node exists only when an
+/// amount is non-zero).
+#[derive(Clone, Copy, Debug)]
+pub struct TransientShaper {
+    attack_env: f32,
+    sustain_env: f32,
+    avg_gain: f32,
+}
+
+impl Default for TransientShaper {
+    fn default() -> Self {
+        Self {
+            attack_env: 0.0,
+            sustain_env: 0.0,
+            avg_gain: 1.0,
+        }
+    }
+}
+
+impl TransientShaper {
+    /// Processes one sample through the transient shaper.
+    pub fn process(&mut self, x: f32, attack_amt: f32, sustain_amt: f32, sample_rate: f32) -> f32 {
+        let aa = sanitize_f32_finite(attack_amt).clamp(-1.0, 1.0);
+        let sa = sanitize_f32_finite(sustain_amt).clamp(-1.0, 1.0);
+        if aa == 0.0 && sa == 0.0 {
+            return x;
+        }
+        let sr = sample_rate.max(1.0);
+        let coeff = |time_s: f32| 1.0 - (-1.0 / (time_s.max(0.0005) * sr)).exp();
+        let ax = x.abs();
+        self.attack_env += coeff(0.003) * (ax - self.attack_env);
+        self.sustain_env += coeff(0.08) * (ax - self.sustain_env);
+        // Reference sensitivity `0.1` -> scaling `0.5 + 5 * 0.1 = 1.0`.
+        let peakiness =
+            ((self.attack_env - self.sustain_env) / (self.sustain_env + 1.0e-6)).clamp(-1.5, 1.5);
+        let (att_scale, sus_scale) = if peakiness > 0.0 {
+            (peakiness, 0.0)
+        } else {
+            (0.0, -peakiness)
+        };
+        let attack_gain = 10.0f32.powf(aa * att_scale * 18.0 / 20.0);
+        let sustain_gain = 10.0f32.powf(sa * sus_scale * 36.0 / 20.0);
+        let gain = (attack_gain * sustain_gain).clamp(0.0, 8.0);
+        self.avg_gain += coeff(0.2) * (gain - self.avg_gain);
+        let makeup = if self.avg_gain > 1.0e-3 {
+            1.0 / self.avg_gain
+        } else {
+            1.0
+        };
+        let wet = x * gain * makeup;
+        sanitize_f32_finite(wet / (1.0 + wet.abs()))
     }
 }
 

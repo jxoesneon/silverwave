@@ -24,8 +24,14 @@ s("bd sd").lpf(slider(400, 100, 2000, 10))._pianoroll()"#
             version: 7,
         })
         .unwrap();
-    assert_eq!(notifs.len(), 3);
+    // EvalFlash + Decorations + Highlights + one real VizFrameReady for
+    // the `._pianoroll()` anchor (rendered from the compiled pattern).
+    assert_eq!(notifs.len(), 4);
     assert!(matches!(notifs[0], EditorRpcNotification::EvalFlash { .. }));
+    assert!(matches!(
+        notifs[3],
+        EditorRpcNotification::VizFrameReady { .. }
+    ));
     assert!(matches!(
         notifs[1],
         EditorRpcNotification::DocumentDecorations { version: 7, .. }
@@ -47,16 +53,20 @@ s("bd sd").lpf(slider(400, 100, 2000, 10))._pianoroll()"#
         .unwrap();
     assert_eq!(w_notifs.len(), 1);
 
-    // ExportAudio request
+    // ExportAudio request writes the bytes to `output_path`.
+    let out_path = std::env::temp_dir().join("silverwave_lsp_export_test.wav");
     let exp_notifs = server
         .handle_request(EditorRpcRequest::ExportAudio {
             uri: "file:///live.sw".to_string(),
             format: AudioExportFormat::WavPcm16,
             cycles: 1.0,
-            output_path: "/tmp/out.wav".to_string(),
+            output_path: out_path.to_string_lossy().into_owned(),
         })
         .unwrap();
     assert!(exp_notifs.is_empty());
+    let written = std::fs::read(&out_path).expect("export file written");
+    assert!(written.starts_with(b"RIFF"));
+    let _ = std::fs::remove_file(&out_path);
 
     // LSP-02: `Halt` cancels pending `ActiveHighlights` and emits empty `spans: []`
     let halt_notifs = server

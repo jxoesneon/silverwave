@@ -2,7 +2,9 @@
 //! NTP Timetag Encoder (`OSC-01`), `/ctrl` State Receiver (`OSC-02`), Remote Stream Control
 //! (`OSC-03`), and Custom `OscShape` Address Interpolation (`OSC-04`).
 
-use crate::types::{ControlValue, DispatchEvent, IoError, OutputSink, StateMap, StreamId};
+use crate::types::{
+    ControlMap, ControlValue, DispatchEvent, IoError, OutputSink, StateMap, StreamId,
+};
 use silverwave_core::Rational;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -306,7 +308,7 @@ fn interpolate_osc_address(template: &str, event: &DispatchEvent) -> Option<Stri
                 }
                 key.push(next_c);
             }
-            let val = event.value.get(&key)?;
+            let val = control_lookup(&event.value, &key)?;
             match val {
                 ControlValue::Str(s) => out.push_str(s),
                 ControlValue::Int(i) => out.push_str(&i.to_string()),
@@ -318,6 +320,40 @@ fn interpolate_osc_address(template: &str, event: &DispatchEvent) -> Option<Stri
         }
     }
     Some(out)
+}
+
+/// Looks up `name` in a control map, falling back to alias-equivalent keys
+/// (Strudel/Tidal spellings resolve through the DSP canonical table, e.g.
+/// a `cutoff` spec finds a value stored under `lpf`, and vice versa).
+/// Exact matches win.
+pub fn control_lookup<'a>(map: &'a ControlMap, name: &str) -> Option<&'a ControlValue> {
+    if let Some(v) = map.get(name) {
+        return Some(v);
+    }
+    let want = silverwave_dsp::canonical_control_key(name)?;
+    map.iter()
+        .find(|(k, _)| silverwave_dsp::canonical_control_key(k).as_deref() == Some(want.as_str()))
+        .map(|(_, v)| v)
+}
+
+/// SuperDirt/Tidal wire name for a control key: SilverWave-internal spellings
+/// (`lpf`, `lpq`, `hpf`, `bpf`, `delay_time`, …) canonicalize to the long
+/// SuperDirt names (`cutoff`, `resonance`, `hcutoff`, `bandf`, `delaytime`, …)
+/// that `Sound.Tidal.Params` emits; already-canonical names pass through.
+pub fn superdirt_key(key: &str) -> String {
+    let canon = silverwave_dsp::canonical_control_key(key).unwrap_or_else(|| key.to_string());
+    match canon.as_str() {
+        "lpf" => "cutoff",
+        "lpq" => "resonance",
+        "hpf" => "hcutoff",
+        "hpq" => "hresonance",
+        "bpf" => "bandf",
+        "bpq" => "bandq",
+        "delay_time" => "delaytime",
+        "delay_feedback" => "delayfeedback",
+        other => other,
+    }
+    .to_string()
 }
 
 fn control_value_to_osc(val: &ControlValue) -> OscType {
@@ -398,7 +434,7 @@ impl OscEngine for SilverWaveOscEngine {
         match &shape.payload_mode {
             OscPayloadMode::ArgList(specs) => {
                 for spec in specs {
-                    if let Some(v) = event.value.get(&spec.param_name) {
+                    if let Some(v) = control_lookup(&event.value, &spec.param_name) {
                         args.push(control_value_to_osc(v));
                     } else {
                         match &spec.default {
@@ -416,15 +452,13 @@ impl OscEngine for SilverWaveOscEngine {
             }
             OscPayloadMode::NamedPairs { required_keys } => {
                 for rk in required_keys {
-                    if !event.value.contains_key(rk) {
+                    if control_lookup(&event.value, rk).is_none() {
                         return Ok(None);
                     }
                 }
                 // Mandatory SuperDirt core fields (`cps`, `cycle`, `delta`, `orbit` — `Section 3.2`, `OSC-01`)
                 let cycle_start: Rational = event.whole.unwrap_or(event.part).start;
-                let orbit_val = event
-                    .value
-                    .get("orbit")
+                let orbit_val = control_lookup(&event.value, "orbit")
                     .and_then(ControlValue::as_i64)
                     .unwrap_or(0) as i32;
                 args.push(OscType::String("cps".to_string()));
@@ -436,11 +470,25 @@ impl OscEngine for SilverWaveOscEngine {
                 args.push(OscType::String("orbit".to_string()));
                 args.push(OscType::Int(orbit_val));
 
+                // Remaining keys emit under their SuperDirt wire names
+                // (`lpf` → `cutoff`, …); alias duplicates collapse to the
+                // first (BTreeMap-ordered) spelling.
+                let mut emitted: Vec<String> = vec![
+                    "cps".to_string(),
+                    "cycle".to_string(),
+                    "delta".to_string(),
+                    "orbit".to_string(),
+                ];
                 for (k, v) in &event.value {
                     if matches!(k.as_str(), "cps" | "cycle" | "delta" | "orbit") {
                         continue;
                     }
-                    args.push(OscType::String(k.clone()));
+                    let wire = superdirt_key(k);
+                    if emitted.contains(&wire) {
+                        continue;
+                    }
+                    emitted.push(wire.clone());
+                    args.push(OscType::String(wire));
                     args.push(control_value_to_osc(v));
                 }
             }

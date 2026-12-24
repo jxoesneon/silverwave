@@ -612,3 +612,35 @@ fn test_byte_span_to_utf16_span_end_failure() {
         Some(Utf16Span::new(0, 2))
     );
 }
+
+/// `repl.rs` — `Default for ReplEngine` delegates to `new()` (stopped,
+/// `cps == 0.5`), and `export_audio_bytes` returns exactly the bytes
+/// `dispatch_command(ExportAudio)` wraps in `Some(..)`.
+#[test]
+fn test_repl_engine_default_and_export_audio_bytes_parity() {
+    let engine = ReplEngine::default();
+    assert_eq!(engine.state.cps, 0.5);
+    assert!(!engine.state.playing);
+    assert!(!engine.state.muted);
+    assert_eq!(engine.state.source, "");
+    assert_eq!(engine.state.eval_generation, 0);
+
+    let mut engine = ReplEngine::new();
+    let direct = engine
+        .export_audio_bytes(AudioExportFormat::WavPcm16, 1.0)
+        .unwrap();
+    let via_dispatch = engine
+        .dispatch_command(ReplCommand::ExportAudio {
+            format: AudioExportFormat::WavPcm16,
+            cycles: 1.0,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct, via_dispatch);
+    assert!(direct.starts_with(b"RIFF"));
+    // Invalid export configs still surface as `ExportError`, not a panic.
+    let err = engine
+        .export_audio_bytes(AudioExportFormat::WavPcm16, 0.0)
+        .unwrap_err();
+    assert!(matches!(err, ReplError::ExportError { .. }));
+}

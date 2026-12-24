@@ -41,3 +41,13 @@ fn export_audio_with_invalid_cycles_propagates_export_error() {
         .unwrap_err();
     assert!(matches!(err, ReplError::ExportError { .. }));
 }
+
+/// `lib.rs` — `Default for SilverWaveLspServer` delegates to
+/// `new(PositionEncoding::Utf16)` (negotiated UTF-16, sketch URI, v1).
+#[test]
+fn default_server_uses_utf16_encoding() {
+    let server = SilverWaveLspServer::default();
+    assert_eq!(server.encoding, PositionEncoding::Utf16);
+    assert_eq!(server.last_uri, "file:///sketch.sw");
+    assert_eq!(server.last_version, 1);
+}

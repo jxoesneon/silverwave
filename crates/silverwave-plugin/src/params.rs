@@ -103,7 +103,13 @@ impl DawMacroParamBank {
         }
     }
 
-    /// Applies a `DawAutomationEvent` from the DAW host.
+    /// Applies a `DawAutomationEvent` from the DAW host, landing the
+    /// parameter directly on its target value. This is the
+    /// block-end landing operation: the processor computes ramped
+    /// intermediate values itself (see `processor.rs`) and calls this
+    /// once per event at the block boundary (and directly, for
+    /// non-realtime callers who want the value now), so direct
+    /// callers keep the historical instant-set behaviour.
     pub fn apply_automation(&mut self, event: DawAutomationEvent) {
         match event {
             DawAutomationEvent::ParamValue {
@@ -146,6 +152,17 @@ impl DawMacroParamBank {
             .and_then(|nid| self.poly_mod_by_note.get(&(param_id, nid)).copied())
             .unwrap_or(0.0);
         (base + poly_offset).clamp(0.0, 1.0)
+    }
+
+    /// Returns the raw polyphonic modulation offset currently stored
+    /// for `(param_id, note_id)`, or `0.0` when the voice has none.
+    /// The processor uses this as the ramp start value when smoothing
+    /// a `PolyParamMod` across a block.
+    pub fn poly_mod_offset(&self, param_id: ParamId, note_id: i32) -> f32 {
+        self.poly_mod_by_note
+            .get(&(param_id, note_id))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Clears polyphonic modulation state when a voice's `note_id` ends.

@@ -460,7 +460,9 @@ fn test_ur_seqp_stack_all() {
 #[test]
 fn test_transpiler_streams_and_mute() {
     let mut session = MiniStreamSession::new();
-    session.bind_stream("d1", s_mini("bd"));
+    session
+        .bind_stream_with_source("d1", "bd", SourceOrigin::root())
+        .expect("mini source compiles");
 
     let script = r#"
 d1: s("bd sd")
@@ -468,7 +470,9 @@ d2: s("hh*4").rom(0.5)
 $: s("cp")
 _$: s("arpy*2")
 "#;
-    session.bind_stream("d2", s_mini("hh*2"));
+    session
+        .bind_stream_with_source("d2", "hh*2", SourceOrigin::root())
+        .expect("mini source compiles");
     let res: FaultTolerantCompileResult = session.eval_script(script);
     assert!(res.updated_streams.contains(&"d1".to_string()));
     assert!(res.retained_previous_streams.contains(&"d2".to_string()));

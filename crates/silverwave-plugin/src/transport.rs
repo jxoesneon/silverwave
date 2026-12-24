@@ -57,16 +57,25 @@ impl DawTransportSynchronizer {
             return None;
         }
 
+        let cps = (self.tempo_bpm / 60.0) / self.beats_per_cycle;
+        let delta_cycles = (buffer_frames as f64 / self.sample_rate) * cps;
+
         if self.sync_mode == PluginSyncMode::HostTransport
             && let Some(pos_beats) = snapshot.pos_beats
         {
             let host_cycle = pos_beats / self.beats_per_cycle;
-            // Monotonic guard across tempo/signature transitions so events never duplicate (`AUD-03`)
-            self.current_cycle_f64 = host_cycle.max(self.current_cycle_f64);
+            // Snap to the host when it jumped backwards by more than one
+            // buffer (loop restart / seek) or moved forwards at all
+            // (catch-up). A host re-reporting a position within the last
+            // buffer of travel keeps our internal advance, so no span is
+            // ever duplicated.
+            if host_cycle < self.current_cycle_f64 - delta_cycles - 1.0e-9
+                || host_cycle > self.current_cycle_f64
+            {
+                self.current_cycle_f64 = host_cycle;
+            }
         }
 
-        let cps = (self.tempo_bpm / 60.0) / self.beats_per_cycle;
-        let delta_cycles = (buffer_frames as f64 / self.sample_rate) * cps;
         let start_c = self.current_cycle_f64;
         let end_c = start_c + delta_cycles;
         self.current_cycle_f64 = end_c;
@@ -107,29 +116,81 @@ pub struct TonalTheoryDescriptor {
 
 impl TonalTheoryDescriptor {
     /// Resolves a Tonal.js scale query (e.g., `"C:minor"`, `"D:dorian"`, `"G:major"`) into intervals and pitch classes (`v0.6.0`).
+    ///
+    /// Pitch classes are genuinely transposed to the tonic and spelled by
+    /// letter advancement (each degree takes the next letter name, with
+    /// `#`/`b` accidentals as needed), so `F:major` yields `Bb` and
+    /// `D:dorian` yields `B` natural — not a hard-coded C-major list.
+    /// Unknown scale names fall back to the major interval pattern.
     pub fn resolve_scale(query: &str) -> Self {
         let mut parts = query.splitn(2, ':');
         let tonic = parts.next().unwrap_or("C").trim().to_uppercase();
         let scale_name = parts.next().unwrap_or("major").trim().to_ascii_lowercase();
-        let (intervals, pitch_classes) = match scale_name.as_str() {
+        let (semitones, intervals): ([i32; 7], [&str; 7]) = match scale_name.as_str() {
             "minor" | "aeolian" => (
-                vec!["1P", "2M", "3m", "4P", "5P", "6m", "7m"],
-                vec!["C", "D", "Eb", "F", "G", "Ab", "Bb"],
+                [0, 2, 3, 5, 7, 8, 10],
+                ["1P", "2M", "3m", "4P", "5P", "6m", "7m"],
             ),
             "dorian" => (
-                vec!["1P", "2M", "3m", "4P", "5P", "6M", "7m"],
-                vec!["C", "D", "Eb", "F", "G", "A", "Bb"],
+                [0, 2, 3, 5, 7, 9, 10],
+                ["1P", "2M", "3m", "4P", "5P", "6M", "7m"],
+            ),
+            "phrygian" => (
+                [0, 1, 3, 5, 7, 8, 10],
+                ["1P", "2m", "3m", "4P", "5P", "6m", "7m"],
+            ),
+            "lydian" => (
+                [0, 2, 4, 6, 7, 9, 11],
+                ["1P", "2M", "3M", "4#", "5P", "6M", "7M"],
+            ),
+            "mixolydian" => (
+                [0, 2, 4, 5, 7, 9, 10],
+                ["1P", "2M", "3M", "4P", "5P", "6M", "7m"],
+            ),
+            "locrian" => (
+                [0, 1, 3, 5, 6, 8, 10],
+                ["1P", "2m", "3m", "4P", "5d", "6m", "7m"],
             ),
             _ => (
-                vec!["1P", "2M", "3M", "4P", "5P", "6M", "7M"],
-                vec!["C", "D", "E", "F", "G", "A", "B"],
+                [0, 2, 4, 5, 7, 9, 11],
+                ["1P", "2M", "3M", "4P", "5P", "6M", "7M"],
             ),
         };
+        let (tonic_pc, tonic_letter_idx) = parse_tonic(&tonic);
+        // Musical letter cycle starting at C.
+        const LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+        const NATURAL_PC: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+        const SHARP_NAMES: [&str; 12] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let pitch_classes: Vec<String> = semitones
+            .iter()
+            .enumerate()
+            .map(|(degree, &semi)| {
+                let letter_idx = (tonic_letter_idx + degree) % 7;
+                let target = (tonic_pc + semi).rem_euclid(12);
+                let mut diff = (target - NATURAL_PC[letter_idx]).rem_euclid(12);
+                if diff > 6 {
+                    diff -= 12;
+                }
+                let accidental = match diff {
+                    0 => "",
+                    1 => "#",
+                    2 => "##",
+                    -1 => "b",
+                    -2 => "bb",
+                    // Diatonic spellings never need triple accidentals;
+                    // fall back to the sharp pitch-class name.
+                    _ => return SHARP_NAMES[target as usize].to_string(),
+                };
+                format!("{}{}", LETTERS[letter_idx], accidental)
+            })
+            .collect();
         Self {
             tonic,
             scale_name,
             intervals: intervals.into_iter().map(String::from).collect(),
-            pitch_classes: pitch_classes.into_iter().map(String::from).collect(),
+            pitch_classes,
         }
     }
 
@@ -138,20 +199,63 @@ impl TonalTheoryDescriptor {
         let ivs = self
             .intervals
             .iter()
-            .map(|s| format!(r#""{}""#, s))
+            .map(|s| format!(r#""{}""#, json_escape(s)))
             .collect::<Vec<_>>()
             .join(",");
         let pcs = self
             .pitch_classes
             .iter()
-            .map(|s| format!(r#""{}""#, s))
+            .map(|s| format!(r#""{}""#, json_escape(s)))
             .collect::<Vec<_>>()
             .join(",");
         format!(
             r#"{{"tonic":"{}","scale":"{}","intervals":[{}],"notes":[{}]}}"#,
-            self.tonic, self.scale_name, ivs, pcs
+            json_escape(&self.tonic),
+            json_escape(&self.scale_name),
+            ivs,
+            pcs
         )
     }
+}
+
+/// Parses an upper-cased tonic token (`C`, `F#`, `DB`, `BB`) into
+/// `(pitch_class 0..12, letter index in C..B cycle)`. Unparseable tonics
+/// fall back to C rather than panicking.
+fn parse_tonic(tonic: &str) -> (i32, usize) {
+    const LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+    const NATURAL_PC: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+    let mut chars = tonic.chars();
+    let Some(first) = chars.next() else {
+        return (0, 0);
+    };
+    let Some(letter_idx) = LETTERS.iter().position(|&l| l == first) else {
+        return (0, 0);
+    };
+    let mut pc = NATURAL_PC[letter_idx];
+    for c in chars {
+        match c {
+            '#' => pc += 1,
+            'B' => pc -= 1,
+            _ => break,
+        }
+    }
+    (pc.rem_euclid(12), letter_idx)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Embedded Co-Performance Bridge running inside the DAW plugin instance (`08-SPEC` §8.2.3).

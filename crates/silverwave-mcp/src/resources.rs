@@ -5,17 +5,30 @@
 #![forbid(unsafe_code)]
 
 use crate::protocol::{
-    ActorOrigin, CoPerformanceBridge, CoPerformanceSessionHub, ERR_DSL_SYNTAX, ERR_INVALID_PARAMS,
-    ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR, ERR_READ_ONLY_VIOLATION,
-    ERR_WIDGET_NOT_FOUND, McpCliArgs, McpProtocolError, SourceSpan, SurgicalTextEdit,
+    ActorOrigin, CoPerformanceBridge, CoPerformanceSessionHub, ERR_DSL_SYNTAX, ERR_EXTERNAL_IO,
+    ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR,
+    ERR_READ_ONLY_VIOLATION, ERR_WIDGET_NOT_FOUND, McpCliArgs, McpProtocolError, SourceSpan,
+    SurgicalTextEdit,
 };
 use crate::security::{
     DefaultSandboxGuard, PathSandboxGuard, PreallocatedAudioCommandRing, RateLimiterPolicy,
     RtAudioCommand, TokenBucketRateLimiter, ToolRateCategory,
 };
 use crate::tools::*;
-use silverwave_core::Rational64;
-use std::collections::BTreeMap;
+use silverwave_core::{
+    ControlMap, EngineCompatibilityProfile, Hap, NoteValue, Rational64, Value, exp2_f64,
+    parse_chord_symbol, parse_scale_descriptor,
+};
+use silverwave_mini::{MiniStreamSession, parse_note_spec};
+use silverwave_viz::{
+    DrawCmd as VizDrawCmd, PianorollOptions, PianorollRenderer, PitchwheelOptions,
+    PitchwheelRenderer, RgbaColor as VizColor, ScopeOptions, ScopeRenderer, SilverWavePianoroll,
+    SilverWavePitchwheel, SilverWaveScope, SilverWaveSpectrum, SilverWaveSpiral, SpectrumOptions,
+    SpiralOptions, SpiralRenderer, VizHap, VizViewport,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 /// Canonical 10 MCP resource URIs exposed by `silverwave-mcp` (`07-SPEC` §3.1).
@@ -213,18 +226,1013 @@ impl SilverWaveMcpServer {
         Ok(())
     }
 
-    /// Reads any of the 10 `silverwave://` resources as a deterministic JSON string (`07-SPEC` §3.1).
+    fn ensure_finite(value: f64, field: &str) -> Result<(), McpProtocolError> {
+        if value.is_finite() {
+            Ok(())
+        } else {
+            Err(McpProtocolError::new(
+                ERR_INVALID_PARAMS,
+                format!("{field} must be finite"),
+            ))
+        }
+    }
+
+    fn ensure_optional_finite(value: Option<f64>, field: &str) -> Result<(), McpProtocolError> {
+        match value {
+            Some(v) => Self::ensure_finite(v, field),
+            None => Ok(()),
+        }
+    }
+
+    fn jnum(v: f64) -> String {
+        if v.is_finite() {
+            format!("{v:.6}")
+        } else {
+            "0.000000".to_string()
+        }
+    }
+
+    fn jstr(s: &str) -> String {
+        format!("\"{}\"", Self::json_escape(s))
+    }
+
+    fn span_json(sp: &SourceSpan) -> String {
+        format!(
+            "{{\"start_byte\":{},\"end_byte\":{},\"start_line\":{},\"start_col\":{},\"end_line\":{},\"end_col\":{}}}",
+            sp.start_byte, sp.end_byte, sp.start_line, sp.start_col, sp.end_line, sp.end_col
+        )
+    }
+
+    fn line_col(code: &str, byte: usize) -> (u32, u32) {
+        let mut line = 1u32;
+        let mut line_start = 0usize;
+        for (i, b) in code.bytes().enumerate() {
+            if i >= byte {
+                break;
+            }
+            if b == b'\n' {
+                line += 1;
+                line_start = i + 1;
+            }
+        }
+        (line, (byte.saturating_sub(line_start) + 1) as u32)
+    }
+
+    fn actor_label(actor: &ActorOrigin) -> String {
+        match actor {
+            ActorOrigin::HumanEditor { editor_id, surface } => {
+                format!("human:{editor_id}:{surface:?}")
+            }
+            ActorOrigin::McpAgent {
+                session_id,
+                client_name,
+                request_id,
+            } => format!("mcp:{session_id}:{client_name}:{request_id}"),
+            ActorOrigin::MidiController { port_id, channel } => {
+                format!("midi:{port_id}:{channel}")
+            }
+            ActorOrigin::AbletonLinkPeer { peer_count } => format!("link:{peer_count}"),
+        }
+    }
+
+    fn control_value_json(v: &ControlValue) -> String {
+        match v {
+            ControlValue::Float(f) => Self::jnum(*f),
+            ControlValue::Int(i) => format!("{i}"),
+            ControlValue::Rational(r) => Self::jstr(&format!("{r}")),
+            ControlValue::Text(s) => Self::jstr(s),
+            ControlValue::Bool(b) => format!("{b}"),
+        }
+    }
+
+    /// Source text to compile for `stream_id`: buffer lines owned by that
+    /// stream when present, else the stored stream expression, else the
+    /// whole buffer.
+    fn code_for_stream(&self, stream_id: Option<&str>) -> String {
+        let Some(id) = stream_id else {
+            return self.hub.buffer_code.clone();
+        };
+        let matched: Vec<&str> = self
+            .hub
+            .buffer_code
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                t.strip_prefix(id).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(|c: char| c.is_whitespace() || c == '$' || c == ':')
+                })
+            })
+            .collect();
+        if !matched.is_empty() {
+            return matched.join("\n");
+        }
+        self.hub
+            .stream_expressions
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.hub.buffer_code.clone())
+    }
+
+    /// Compiles `code` through `silverwave-mini` and queries its combined
+    /// control pattern over `[begin, end)` cycles.
+    fn compiled_haps(code: &str, begin: f64, end: f64) -> Vec<Hap<ControlMap>> {
+        let (Some(b), Some(e)) = (
+            Rational64::from_f64_approx(begin, Rational64::MAX_DENOMINATOR),
+            Rational64::from_f64_approx(end, Rational64::MAX_DENOMINATOR),
+        ) else {
+            return Vec::new();
+        };
+        if e <= b {
+            return Vec::new();
+        }
+        let mut session = MiniStreamSession::new();
+        let _ = session.eval_script(code);
+        session.combined_pattern().query_arc(b, e)
+    }
+
+    fn token_to_midi(token: &str) -> f32 {
+        let head = token.split(':').next().unwrap_or(token);
+        if let Ok(n) = head.parse::<f64>()
+            && n.is_finite()
+        {
+            return n as f32;
+        }
+        let bare = head.split(['@', '*', '!', '?', '/']).next().unwrap_or(head);
+        for cand in [head, bare] {
+            if let Some(spec) = parse_note_spec(cand) {
+                return (12 * (spec.octave + 1) + spec.pitch_class) as f32;
+            }
+            if let Some((pc, oct)) = NoteValue::parse_pitch_name(cand) {
+                return (12 * (oct + 1) + pc) as f32;
+            }
+        }
+        if let Some(parsed) = parse_chord_symbol(head) {
+            return (12 * (parsed.root_octave + 1) + parsed.root_semitone) as f32;
+        }
+        // Sample atoms (`bd`, `sd`, ...) carry no pitch: assign a stable
+        // row from an FNV-1a hash of the token so rhythm patterns stay
+        // visible in pitch-based visualizers (documented fallback).
+        let mut hash: u32 = 0x811c_9dc5;
+        for b in token.bytes() {
+            hash ^= b as u32;
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        (36 + (hash % 37)) as f32
+    }
+
+    fn hap_to_viz(hap: &Hap<ControlMap>) -> Option<VizHap> {
+        let controls = &hap.value;
+        let (label, midi) = if let Some(Value::Note(nv)) = controls.get("note") {
+            let m = nv
+                .to_midi(EngineCompatibilityProfile::SuperDoughC4)
+                .unwrap_or(60.0);
+            (format!("{m:.0}"), m as f32)
+        } else {
+            let tok = ["s", "note", "n"]
+                .iter()
+                .find_map(|k| match controls.get(*k) {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Float(f)) => Some(format!("{f:.0}")),
+                    Some(Value::Int(i)) => Some(format!("{i}")),
+                    _ => None,
+                })?;
+            let m = Self::token_to_midi(&tok);
+            (tok, m)
+        };
+        let span = hap.whole_or_part();
+        let mut viz = VizHap::new(span.begin.to_f64(), span.end.to_f64(), midi);
+        viz.label = Some(label);
+        if let Some(v) = ["velocity", "gain", "amp"]
+            .iter()
+            .find_map(|k| controls.get(*k).and_then(Value::as_f64))
+            && v.is_finite()
+        {
+            viz.velocity = v.clamp(0.0, 1.0) as f32;
+        }
+        Some(viz)
+    }
+
+    fn viz_haps_for(&self, begin: f64, end: f64, stream_id: Option<&str>) -> Vec<VizHap> {
+        let code = self.code_for_stream(stream_id);
+        Self::compiled_haps(&code, begin, end)
+            .iter()
+            .filter_map(Self::hap_to_viz)
+            .collect()
+    }
+
+    fn viz_first_command_kind(cmds: &[VizDrawCmd]) -> &'static str {
+        cmds.first().map_or("none", |c| match c {
+            VizDrawCmd::Clear { .. } => "clear",
+            VizDrawCmd::FillRect { .. } => "fill_rect",
+            VizDrawCmd::StrokeRect { .. } => "stroke_rect",
+            VizDrawCmd::Line { .. } => "line",
+            VizDrawCmd::Polyline { .. } => "polyline",
+            VizDrawCmd::Circle { .. } => "circle",
+            VizDrawCmd::Arc { .. } => "arc",
+            VizDrawCmd::Text { .. } => "text",
+        })
+    }
+
+    /// Reads any of the 10 `silverwave://` resources as a deterministic JSON
+    /// string with a real per-URI payload from live server state
+    /// (`07-SPEC` §3.1). Unknown URIs keep the `-32602` unsupported error.
+    /// `theory/*` resources are generated deterministically from
+    /// `silverwave-core` tonal tables (the hub carries no scale table).
     pub fn read_resource_json(&self, uri: &str) -> Result<String, McpProtocolError> {
-        if !uri.starts_with("silverwave://") {
-            return Err(McpProtocolError::new(
+        let base = format!(
+            "\"uri\":{},\"revision\":{},\"cps\":{}",
+            Self::jstr(uri),
+            self.hub.revision,
+            Self::jnum(self.cps)
+        );
+        match uri {
+            "silverwave://session/buffer" => {
+                let cursors: Vec<String> = self
+                    .hub
+                    .human_cursors
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{{\"editor_id\":{},\"cursor_byte\":{},\"selection_end_byte\":{}}}",
+                            Self::jstr(&c.editor_id),
+                            c.cursor_byte,
+                            c.selection_end_byte
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"code\":{},\"active_cycle\":{},\"is_playing\":{},\"last_actor\":{},\"human_cursors\":[{}]}}",
+                    Self::jstr(&self.hub.buffer_code),
+                    Self::jstr(&format!("{}", self.hub.active_cycle)),
+                    self.is_playing,
+                    Self::jstr(&Self::actor_label(&self.hub.last_actor)),
+                    cursors.join(",")
+                ))
+            }
+            "silverwave://session/streams" => {
+                let mut ids: BTreeSet<String> = BTreeSet::new();
+                ids.extend(self.stream_muted.keys().cloned());
+                ids.extend(self.stream_soloed.keys().cloned());
+                ids.extend(self.hub.stream_expressions.keys().cloned());
+                let any_solo = self.stream_soloed.values().any(|&s| s);
+                let streams: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        let muted = *self.stream_muted.get(id).unwrap_or(&false);
+                        let soloed = *self.stream_soloed.get(id).unwrap_or(&false);
+                        let audible = if any_solo { soloed && !muted } else { !muted };
+                        let expr = self
+                            .hub
+                            .stream_expressions
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_default();
+                        format!(
+                            "{{\"stream_id\":{},\"expression\":{},\"muted\":{},\"soloed\":{},\"effectively_audible\":{}}}",
+                            Self::jstr(id),
+                            Self::jstr(&expr),
+                            muted,
+                            soloed,
+                            audible
+                        )
+                    })
+                    .collect();
+                Ok(format!("{{{base},\"streams\":[{}]}}", streams.join(",")))
+            }
+            "silverwave://session/clock" => {
+                let c = self.get_clock_snapshot(GetClockSnapshotRequest {})?;
+                Ok(format!(
+                    "{{{base},\"is_playing\":{},\"cycle_rational\":{},\"cycle_f64\":{},\"bpm\":{},\"beats_per_cycle\":{},\"bar_index\":{},\"beat_in_bar\":{},\"sample_frame\":{},\"sample_rate\":{},\"audio_buffer_frames\":{},\"xrun_count\":{},\"fill_latch\":{},\"xfader_position\":{},\"looper_frozen\":{},\"link\":{{\"enabled\":{},\"num_peers\":{},\"quantum_beats\":{},\"start_stop_sync\":{},\"link_beat\":{},\"link_phase\":{},\"latency_offset_ms\":{}}}}}",
+                    c.is_playing,
+                    Self::jstr(&format!("{}", c.cycle_rational)),
+                    Self::jnum(c.cycle_f64),
+                    Self::jnum(c.bpm),
+                    Self::jnum(c.beats_per_cycle),
+                    c.bar_index,
+                    Self::jnum(c.beat_in_bar),
+                    c.sample_frame,
+                    c.sample_rate,
+                    c.audio_buffer_frames,
+                    c.xrun_count,
+                    self.fill_latch,
+                    Self::jnum(self.xfader_position as f64),
+                    self.looper_frozen,
+                    c.link.enabled,
+                    c.link.num_peers,
+                    Self::jnum(c.link.quantum_beats),
+                    c.link.start_stop_sync,
+                    Self::jnum(c.link.link_beat),
+                    Self::jnum(c.link.link_phase),
+                    Self::jnum(c.link.latency_offset_ms)
+                ))
+            }
+            "silverwave://session/highlights" => {
+                let now = self.hub.active_cycle.to_f64();
+                let haps = Self::compiled_haps(&self.hub.buffer_code, now, now + 1.0);
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                for h in &haps {
+                    for loc in &h.context.locations {
+                        if loc.start <= loc.end && loc.end <= self.hub.buffer_code.len() {
+                            spans.push((loc.start, loc.end));
+                        }
+                    }
+                }
+                spans.sort();
+                spans.dedup();
+                let entries: Vec<String> = spans
+                    .iter()
+                    .map(|&(s, e)| {
+                        let (sl, sc) = Self::line_col(&self.hub.buffer_code, s);
+                        let (el, ec) = Self::line_col(&self.hub.buffer_code, e);
+                        Self::span_json(&SourceSpan {
+                            start_byte: s,
+                            end_byte: e,
+                            start_line: sl,
+                            start_col: sc,
+                            end_line: el,
+                            end_col: ec,
+                        })
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"active_cycle\":{},\"cycle_f64\":{},\"highlights\":[{}]}}",
+                    Self::jstr(&format!("{}", self.hub.active_cycle)),
+                    Self::jnum(now),
+                    entries.join(",")
+                ))
+            }
+            "silverwave://session/widgets" => {
+                let sliders = Self::discover_sliders_in_code(&self.hub.buffer_code);
+                let widgets: Vec<String> = sliders
+                    .iter()
+                    .map(|s| {
+                        let label = s
+                            .label
+                            .as_ref()
+                            .map(|l| Self::jstr(l))
+                            .unwrap_or_else(|| "null".to_string());
+                        let step = s
+                            .step
+                            .map(Self::jnum)
+                            .unwrap_or_else(|| "null".to_string());
+                        let owner = s
+                            .owning_stream_id
+                            .as_ref()
+                            .map(|o| Self::jstr(o))
+                            .unwrap_or_else(|| "null".to_string());
+                        format!(
+                            "{{\"widget_id\":{},\"index_in_buffer\":{},\"label\":{},\"value\":{},\"min\":{},\"max\":{},\"step\":{},\"call_span\":{},\"value_literal_span\":{},\"owning_stream_id\":{}}}",
+                            Self::jstr(&s.widget_id),
+                            s.index_in_buffer,
+                            label,
+                            Self::jnum(s.value),
+                            Self::jnum(s.min),
+                            Self::jnum(s.max),
+                            step,
+                            Self::span_json(&s.call_span),
+                            Self::span_json(&s.value_literal_span),
+                            owner
+                        )
+                    })
+                    .collect();
+                let controls: Vec<String> = self
+                    .control_states
+                    .values()
+                    .map(|e| {
+                        format!(
+                            "{{\"key\":{},\"value\":{},\"updated_at_cycle\":{}}}",
+                            Self::jstr(&e.key),
+                            Self::control_value_json(&e.value),
+                            Self::jstr(&format!("{}", e.updated_at_cycle))
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"widgets\":[{}],\"control_states\":[{}]}}",
+                    widgets.join(","),
+                    controls.join(",")
+                ))
+            }
+            "silverwave://dsp/orbits" => {
+                let total_voices: u32 = self.orbits.iter().map(|o| o.active_voices).sum();
+                let orbits: Vec<String> = self
+                    .orbits
+                    .iter()
+                    .map(|o| {
+                        let duck = o
+                            .duck_target_orbit
+                            .map(|d| format!("{d}"))
+                            .unwrap_or_else(|| "null".to_string());
+                        format!(
+                            "{{\"orbit_index\":{},\"gain_db\":{},\"pan\":{},\"muted\":{},\"active_voices\":{},\"rms_dbfs_l\":{},\"rms_dbfs_r\":{},\"peak_dbfs_l\":{},\"peak_dbfs_r\":{},\"compressor_gr_db\":{},\"reverb_room\":{},\"delay_send\":{},\"delay_feedback\":{},\"duck_target_orbit\":{}}}",
+                            o.orbit_index,
+                            Self::jnum(o.gain_db),
+                            Self::jnum(o.pan),
+                            o.muted,
+                            o.active_voices,
+                            Self::jnum(o.rms_dbfs_l as f64),
+                            Self::jnum(o.rms_dbfs_r as f64),
+                            Self::jnum(o.peak_dbfs_l as f64),
+                            Self::jnum(o.peak_dbfs_r as f64),
+                            Self::jnum(o.compressor_gr_db as f64),
+                            Self::jnum(o.reverb_room),
+                            Self::jnum(o.delay_send),
+                            Self::jnum(o.delay_feedback),
+                            duck
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"total_active_voices\":{},\"orbits\":[{}]}}",
+                    total_voices,
+                    orbits.join(",")
+                ))
+            }
+            "silverwave://dsp/samples" => {
+                let total_mem: usize = self.sample_banks.iter().map(|b| b.memory_bytes).sum();
+                let banks: Vec<String> = self
+                    .sample_banks
+                    .iter()
+                    .map(|b| {
+                        format!(
+                            "{{\"bank_name\":{},\"variant_count\":{},\"loaded_variants\":{},\"source_kind\":{},\"memory_bytes\":{}}}",
+                            Self::jstr(&b.bank_name),
+                            b.variant_count,
+                            b.loaded_variants,
+                            Self::jstr(&b.source_kind),
+                            b.memory_bytes
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"total_banks\":{},\"total_memory_bytes\":{},\"banks\":[{}]}}",
+                    self.sample_banks.len(),
+                    total_mem,
+                    banks.join(",")
+                ))
+            }
+            "silverwave://theory/scales" => {
+                const NAMES: [&str; 24] = [
+                    "major",
+                    "minor",
+                    "dorian",
+                    "phrygian",
+                    "lydian",
+                    "mixolydian",
+                    "locrian",
+                    "harmonic:minor",
+                    "melodic:minor",
+                    "major:pentatonic",
+                    "minor:pentatonic",
+                    "blues",
+                    "whole:tone",
+                    "diminished",
+                    "augmented",
+                    "bebop",
+                    "hirajoshi",
+                    "iwato",
+                    "kumoi",
+                    "pelog",
+                    "prometheus",
+                    "enigmatic",
+                    "phrygian:dominant",
+                    "chromatic",
+                ];
+                const PC: [&str; 12] = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                let scales: Vec<String> = NAMES
+                    .iter()
+                    .map(|name| {
+                        let (root_midi, intervals) = parse_scale_descriptor(&format!("C:{name}"));
+                        let ivs: Vec<String> =
+                            intervals.iter().map(|i| format!("{i}")).collect();
+                        let midis: Vec<i32> =
+                            intervals.iter().map(|i| root_midi + i).collect();
+                        let notes: Vec<String> = midis
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "{}{}",
+                                    PC[m.rem_euclid(12) as usize],
+                                    m.div_euclid(12) - 1
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "{{\"name\":{},\"root_midi\":{},\"intervals\":[{}],\"notes_midi\":[{}],\"notes\":[{}]}}",
+                            Self::jstr(name),
+                            root_midi,
+                            ivs.join(","),
+                            midis
+                                .iter()
+                                .map(|m| format!("{m}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            notes.iter().map(|n| Self::jstr(n)).collect::<Vec<_>>().join(",")
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"source\":\"silverwave-core tonal scale tables (deterministic; hub carries no scale table)\",\"scales\":[{}]}}",
+                    scales.join(",")
+                ))
+            }
+            "silverwave://theory/voicings" => {
+                const SYMBOLS: [&str; 12] = [
+                    "Cmaj7",
+                    "C",
+                    "Dm7",
+                    "Dm9",
+                    "G7",
+                    "G13",
+                    "Am7",
+                    "Fmaj13",
+                    "Cdim7",
+                    "Caug",
+                    "Csus4",
+                    "Cmaj7@triad",
+                ];
+                const PC: [&str; 12] = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                let voicings: Vec<String> = SYMBOLS
+                    .iter()
+                    .filter_map(|sym| {
+                        let p = parse_chord_symbol(sym)?;
+                        let root_midi = 12 * (p.root_octave + 1) + p.root_semitone;
+                        let midis: Vec<i32> =
+                            p.intervals.iter().map(|i| root_midi + i).collect();
+                        let notes: Vec<String> = midis
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "{}{}",
+                                    PC[m.rem_euclid(12) as usize],
+                                    m.div_euclid(12) - 1
+                                )
+                            })
+                            .collect();
+                        let dict = p
+                            .inline_dict
+                            .as_ref()
+                            .map(|d| Self::jstr(d))
+                            .unwrap_or_else(|| "null".to_string());
+                        Some(format!(
+                            "{{\"symbol\":{},\"root_semitone\":{},\"root_octave\":{},\"root_midi\":{},\"quality\":{},\"inline_dict\":{},\"intervals\":[{}],\"notes_midi\":[{}],\"notes\":[{}]}}",
+                            Self::jstr(sym),
+                            p.root_semitone,
+                            p.root_octave,
+                            root_midi,
+                            Self::jstr(&p.quality),
+                            dict,
+                            p.intervals
+                                .iter()
+                                .map(|i| format!("{i}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            midis
+                                .iter()
+                                .map(|m| format!("{m}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            notes
+                                .iter()
+                                .map(|n| Self::jstr(n))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ))
+                    })
+                    .collect();
+                Ok(format!(
+                    "{{{base},\"source\":\"silverwave-core tonal chord parser (deterministic; hub carries no voicing table)\",\"voicings\":[{}]}}",
+                    voicings.join(",")
+                ))
+            }
+            "silverwave://viz/pianoroll" => {
+                let now = self.hub.active_cycle.to_f64();
+                let (cmds, haps) =
+                    self.build_viz_frame(VisualizerKind::Pianoroll, None, 4.0, 800, 200);
+                let first_kind = Self::viz_first_command_kind(&cmds);
+                Ok(format!(
+                    "{{{base},\"kind\":\"pianoroll\",\"playhead_cycle\":{},\"playhead_f64\":{},\"draw_cmd_count\":{},\"hap_count\":{},\"first_command_kind\":\"{}\"}}",
+                    Self::jstr(&format!("{}", self.hub.active_cycle)),
+                    Self::jnum(now),
+                    cmds.len(),
+                    haps.len(),
+                    first_kind
+                ))
+            }
+            // Any URI outside the 10 canonical resources (the match arms
+            // above enumerate exactly `MCP_RESOURCE_URIS`) keeps the
+            // same `-32602` unsupported error the former early guard
+            // returned.
+            _ => Err(McpProtocolError::new(
                 ERR_INVALID_PARAMS,
                 format!("Unsupported resource URI: {}", uri),
-            ));
+            )),
         }
-        Ok(format!(
-            "{{\"uri\":\"{}\",\"revision\":{},\"cps\":{:.4}}}",
-            uri, self.hub.revision, self.cps
-        ))
+    }
+
+    fn rgba_f32(c: VizColor) -> [f32; 4] {
+        [
+            c.r as f32 / 255.0,
+            c.g as f32 / 255.0,
+            c.b as f32 / 255.0,
+            c.a as f32 / 255.0,
+        ]
+    }
+
+    /// Translates `silverwave-viz` draw commands into the MCP `DrawCmd`
+    /// vocabulary: `Clear`→`Clear`, `FillRect`→`Rect`,
+    /// `StrokeRect`→`Rect` (transparent fill + stroke), `Line`→`Line`,
+    /// `Polyline`→`Polyline`, `Circle`→full-turn `ArcSegment` (fill wins
+    /// over stroke when both are present; a circle with neither is
+    /// dropped), `Arc`→`ArcSegment`, `Text`→`Text`. `Rect.active_hap` is
+    /// set when the fill/stroke color equals `active_color`.
+    fn translate_viz_cmds(cmds: &[VizDrawCmd], active_color: VizColor) -> Vec<DrawCmd> {
+        let mut out = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            match cmd {
+                VizDrawCmd::Clear { color } => out.push(DrawCmd::Clear {
+                    rgba: Self::rgba_f32(*color),
+                }),
+                VizDrawCmd::FillRect { x, y, w, h, color } => out.push(DrawCmd::Rect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    corner_radius: 0.0,
+                    fill_rgba: Self::rgba_f32(*color),
+                    stroke_rgba: None,
+                    active_hap: *color == active_color,
+                }),
+                VizDrawCmd::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    thickness,
+                    color,
+                } => out.push(DrawCmd::Rect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    corner_radius: 0.0,
+                    fill_rgba: [0.0, 0.0, 0.0, 0.0],
+                    stroke_rgba: Some((Self::rgba_f32(*color), *thickness)),
+                    active_hap: *color == active_color,
+                }),
+                VizDrawCmd::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    thickness,
+                    color,
+                    ..
+                } => out.push(DrawCmd::Line {
+                    x1: *x1,
+                    y1: *y1,
+                    x2: *x2,
+                    y2: *y2,
+                    width: *thickness,
+                    rgba: Self::rgba_f32(*color),
+                }),
+                VizDrawCmd::Polyline {
+                    points,
+                    thickness,
+                    color,
+                    closed,
+                    ..
+                } => out.push(DrawCmd::Polyline {
+                    points: points.clone(),
+                    width: *thickness,
+                    rgba: Self::rgba_f32(*color),
+                    closed: *closed,
+                }),
+                VizDrawCmd::Circle {
+                    cx,
+                    cy,
+                    radius,
+                    fill,
+                    stroke,
+                } => {
+                    let (r_inner, r_outer, fill_rgba) = match (fill, stroke) {
+                        (Some(fc), Some((t, _))) => (0.0, *radius + *t * 0.5, Self::rgba_f32(*fc)),
+                        (Some(fc), None) => (0.0, *radius, Self::rgba_f32(*fc)),
+                        (None, Some((t, sc))) => (
+                            (*radius - *t * 0.5).max(0.0),
+                            *radius + *t * 0.5,
+                            Self::rgba_f32(*sc),
+                        ),
+                        (None, None) => continue,
+                    };
+                    out.push(DrawCmd::ArcSegment {
+                        cx: *cx,
+                        cy: *cy,
+                        r_inner,
+                        r_outer,
+                        start_rad: 0.0,
+                        end_rad: std::f32::consts::TAU,
+                        fill_rgba,
+                    });
+                }
+                VizDrawCmd::Arc {
+                    cx,
+                    cy,
+                    radius,
+                    start_rad,
+                    end_rad,
+                    thickness,
+                    color,
+                    ..
+                } => out.push(DrawCmd::ArcSegment {
+                    cx: *cx,
+                    cy: *cy,
+                    r_inner: (*radius - *thickness * 0.5).max(0.0),
+                    r_outer: *radius + *thickness * 0.5,
+                    start_rad: *start_rad,
+                    end_rad: *end_rad,
+                    fill_rgba: Self::rgba_f32(*color),
+                }),
+                VizDrawCmd::Text {
+                    x,
+                    y,
+                    content,
+                    size_px,
+                    color,
+                    ..
+                } => out.push(DrawCmd::Text {
+                    x: *x,
+                    y: *y,
+                    size_px: *size_px,
+                    rgba: Self::rgba_f32(*color),
+                    label: content.clone(),
+                }),
+            }
+        }
+        out
+    }
+
+    fn midi_freq_hz(midi: f32) -> f64 {
+        440.0 * exp2_f64((midi as f64 - 69.0) / 12.0)
+    }
+
+    /// Deterministic time-domain samples synthesized from the queried haps
+    /// (sum of per-hap-window-gated sines at each hap's pitch). The server
+    /// owns no live audio tap, so this is the honest offline waveform.
+    fn scope_samples(haps: &[VizHap], now: f64, window: f64) -> Vec<f32> {
+        const N: usize = 512;
+        let mut out = vec![0.0f32; N];
+        for hap in haps {
+            if !hap.midi_pitch.is_finite() {
+                continue;
+            }
+            let freq = Self::midi_freq_hz(hap.midi_pitch);
+            let amp = (hap.velocity.clamp(0.0, 1.0) * 0.5) as f64;
+            for (i, s) in out.iter_mut().enumerate() {
+                let pos = now + window * (i as f64) / (N as f64);
+                if pos >= hap.start_cycle && pos < hap.end_cycle {
+                    let phase =
+                        2.0 * std::f64::consts::PI * freq * (i as f64) / 48_000.0 + hap.start_cycle;
+                    *s += (amp * phase.sin()) as f32;
+                }
+            }
+        }
+        for s in &mut out {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        out
+    }
+
+    /// Deterministic magnitude spectrum (128 linear bins, dBFS) with a
+    /// Gaussian peak per hap pitch over a −60 dB floor.
+    fn spectrum_bins(haps: &[VizHap]) -> Vec<f32> {
+        const NB: usize = 128;
+        let mut bins = vec![-60.0f32; NB];
+        for hap in haps {
+            if !hap.midi_pitch.is_finite() {
+                continue;
+            }
+            let freq = Self::midi_freq_hz(hap.midi_pitch);
+            let center = (freq / 24_000.0 * (NB as f64 - 1.0)).clamp(0.0, NB as f64 - 1.0);
+            for (i, b) in bins.iter_mut().enumerate() {
+                let d = (i as f64) - center;
+                if d.abs() <= 4.0 {
+                    let cand = (-3.0 - 6.0 * d * d) as f32;
+                    if cand > *b {
+                        *b = cand;
+                    }
+                }
+            }
+        }
+        bins
+    }
+
+    /// Builds the real `silverwave-viz` frame for `kind` from hub buffer
+    /// code (compiled via `silverwave-mini`), plus the queried haps.
+    fn build_viz_frame(
+        &self,
+        kind: VisualizerKind,
+        stream_id: Option<&str>,
+        window_cycles: f64,
+        width_px: u32,
+        height_px: u32,
+    ) -> (Vec<VizDrawCmd>, Vec<VizHap>) {
+        let now = self.hub.active_cycle.to_f64();
+        let window = if window_cycles.is_finite() && window_cycles > 0.0 {
+            window_cycles.min(64.0)
+        } else {
+            1.0
+        };
+        let begin = (now - window).max(0.0);
+        let haps = self.viz_haps_for(begin, now + window, stream_id);
+        let viewport = VizViewport {
+            width: width_px.clamp(1, 4096) as f32,
+            height: height_px.clamp(1, 4096) as f32,
+            ..VizViewport::default()
+        };
+        let cmds = match kind {
+            VisualizerKind::Pianoroll | VisualizerKind::Punchcard => {
+                let opts = PianorollOptions {
+                    cycles: (window.ceil() as u32).clamp(1, 16),
+                    labels: true,
+                    ..PianorollOptions::default()
+                };
+                if kind == VisualizerKind::Pianoroll {
+                    SilverWavePianoroll::render_pianoroll(&haps, now, &opts, &viewport)
+                } else {
+                    SilverWavePianoroll::render_punchcard(&haps, now, &opts, &viewport)
+                }
+            }
+            VisualizerKind::Spiral => {
+                SilverWaveSpiral::render_spiral(&haps, now, &SpiralOptions::default(), &viewport)
+            }
+            VisualizerKind::Pitchwheel => SilverWavePitchwheel::render_pitchwheel(
+                &haps,
+                now,
+                &PitchwheelOptions::default(),
+                &viewport,
+            ),
+            VisualizerKind::Scope => {
+                let samples = Self::scope_samples(&haps, begin, window * 2.0);
+                SilverWaveScope::render_scope(&samples, &ScopeOptions::default(), &viewport)
+            }
+            VisualizerKind::Spectrum => {
+                let bins = Self::spectrum_bins(&haps);
+                SilverWaveSpectrum::render_spectrum_at(
+                    &bins,
+                    48_000,
+                    &SpectrumOptions::default(),
+                    &viewport,
+                    now,
+                )
+            }
+        };
+        (cmds, haps)
+    }
+
+    fn json_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    fn json_get_string(raw: &str, key: &str) -> Option<String> {
+        for pat in [format!("\"{}\":\"", key), format!("\"{}\": \"", key)] {
+            if let Some(pos) = raw.find(&pat) {
+                let rest = &raw[pos + pat.len()..];
+                let mut out = String::new();
+                let mut esc = false;
+                for ch in rest.chars() {
+                    if esc {
+                        out.push(ch);
+                        esc = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        esc = true;
+                        continue;
+                    }
+                    if ch == '"' {
+                        return Some(out);
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        None
+    }
+    fn json_get_bool(raw: &str, key: &str) -> Option<bool> {
+        for pat in [format!("\"{}\":true", key), format!("\"{}\": true", key)] {
+            if raw.contains(&pat) {
+                return Some(true);
+            }
+        }
+        for pat in [format!("\"{}\":false", key), format!("\"{}\": false", key)] {
+            if raw.contains(&pat) {
+                return Some(false);
+            }
+        }
+        None
+    }
+    fn json_get_f64(raw: &str, key: &str) -> Option<f64> {
+        for pat in [format!("\"{}\":", key), format!("\"{}\": ", key)] {
+            if let Some(pos) = raw.find(&pat) {
+                let rest = raw[pos + pat.len()..].trim_start();
+                let num: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                    .collect();
+                if let Ok(v) = num.parse::<f64>() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+    fn json_get_u64(raw: &str, key: &str) -> Option<u64> {
+        Self::json_get_f64(raw, key).and_then(|v| if v >= 0.0 { Some(v as u64) } else { None })
+    }
+    fn json_get_string_list(raw: &str, key: &str) -> Option<Vec<String>> {
+        for pat in [format!("\"{}\":[", key), format!("\"{}\": [", key)] {
+            if let Some(pos) = raw.find(&pat) {
+                let rest = &raw[pos + pat.len()..];
+                let end = rest.find(']')?;
+                let inner = &rest[..end];
+                let mut out = Vec::new();
+                let mut cur = String::new();
+                let mut in_str = false;
+                let mut esc = false;
+                for ch in inner.chars() {
+                    if esc {
+                        cur.push(ch);
+                        esc = false;
+                        continue;
+                    }
+                    match ch {
+                        '\\' if in_str => esc = true,
+                        '"' if in_str => {
+                            out.push(std::mem::take(&mut cur));
+                            in_str = false;
+                        }
+                        '"' => in_str = true,
+                        c if in_str => cur.push(c),
+                        _ => {}
+                    }
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+    fn rational_from_json(raw: &str, key: &str, default: i64) -> Rational64 {
+        Self::json_get_f64(raw, key)
+            .and_then(|v| Rational64::from_f64_approx(v, Rational64::MAX_DENOMINATOR))
+            .unwrap_or_else(|| Rational64::from_integer(default))
+    }
+    fn json_get_id(raw: &str) -> String {
+        if let Some(s) = Self::json_get_string(raw, "id") {
+            return format!("\"{}\"", Self::json_escape(&s));
+        }
+        if let Some(n) = Self::json_get_f64(raw, "id")
+            && n.fract() == 0.0
+        {
+            return format!("{}", n as i64);
+        }
+        "null".to_string()
+    }
+    fn jsonrpc_ok(id: &str, result: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+            id, result
+        )
+    }
+    fn jsonrpc_err(id: &str, err: &McpProtocolError) -> String {
+        let data = err
+            .data
+            .as_ref()
+            .map(|d| format!(",\"data\":\"{}\"", Self::json_escape(d)))
+            .unwrap_or_default();
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":\"{}\"{}}}}}",
+            id,
+            err.code,
+            Self::json_escape(&err.message),
+            data
+        )
     }
 
     /// Handles a raw JSON-RPC 2.0 request over `stdio` or `http+sse`, guaranteeing `stdout` JSON purity (`07-SPEC` §1.3 & §6.1).
@@ -246,20 +1254,1047 @@ impl SilverWaveMcpServer {
                 "Missing jsonrpc 2.0 version field",
             ));
         }
+        let id = Self::json_get_id(trimmed);
         self.rate_limiter
             .check_and_consume(client_id, ToolRateCategory::ReadOnlyQuery)?;
-        if trimmed.contains("\"method\":\"initialize\"")
-            || trimmed.contains("\"method\": \"initialize\"")
+        let method = Self::json_get_string(trimmed, "method").unwrap_or_default();
+        match method.as_str() {
+            "initialize" => Ok(Self::jsonrpc_ok(
+                &id,
+                &format!(
+                    "{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{\"listChanged\":false}},\"resources\":{{\"subscribe\":true,\"listChanged\":true}},\"prompts\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"silverwave-mcp\",\"version\":\"{}\"}}}}",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            )),
+            "ping" => Ok(Self::jsonrpc_ok(&id, "{}")),
+            "tools/list" => {
+                let tools = MCP_ALL_42_TOOL_NAMES.iter().map(|n| format!("{{\"name\":\"{}\",\"description\":\"SilverWave tool {}\",\"inputSchema\":{{\"type\":\"object\"}}}}", n, n)).collect::<Vec<_>>().join(",");
+                Ok(Self::jsonrpc_ok(&id, &format!("{{\"tools\":[{}]}}", tools)))
+            }
+            "resources/list" => {
+                let resources = MCP_RESOURCE_URIS
+                    .iter()
+                    .map(|u| {
+                        format!(
+                            "{{\"uri\":\"{}\",\"name\":\"{}\",\"mimeType\":\"application/json\"}}",
+                            u, u
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Ok(Self::jsonrpc_ok(
+                    &id,
+                    &format!("{{\"resources\":[{}]}}", resources),
+                ))
+            }
+            "resources/read" => {
+                let uri = Self::json_get_string(trimmed, "uri").unwrap_or_default();
+                match self.read_resource_json(&uri) {
+                    Ok(text) => Ok(Self::jsonrpc_ok(
+                        &id,
+                        &format!(
+                            "{{\"contents\":[{{\"uri\":\"{}\",\"mimeType\":\"application/json\",\"text\":\"{}\"}}]}}",
+                            Self::json_escape(&uri),
+                            Self::json_escape(&text)
+                        ),
+                    )),
+                    Err(e) => Ok(Self::jsonrpc_err(&id, &e)),
+                }
+            }
+            "prompts/list" => {
+                let prompts = self
+                    .list_prompts()
+                    .into_iter()
+                    .map(|p| {
+                        format!(
+                            "{{\"name\":\"{}\",\"description\":\"{}\"}}",
+                            Self::json_escape(&p.name),
+                            Self::json_escape(&p.description)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Ok(Self::jsonrpc_ok(
+                    &id,
+                    &format!("{{\"prompts\":[{}]}}", prompts),
+                ))
+            }
+            "prompts/get" => {
+                let name = Self::json_get_string(trimmed, "name").unwrap_or_default();
+                let pid = match name.as_str() {
+                    "live_code_session" => SilverWavePromptId::LiveCodeSession,
+                    "compose_pattern" => SilverWavePromptId::ComposePattern,
+                    "transition_arrangement" => SilverWavePromptId::TransitionArrangement,
+                    "sound_design_synth" => SilverWavePromptId::SoundDesignSynth,
+                    "diagnose_audio_setup" => SilverWavePromptId::DiagnoseAudioSetup,
+                    _ => {
+                        return Ok(Self::jsonrpc_err(
+                            &id,
+                            &McpProtocolError::new(ERR_INVALID_PARAMS, "Unknown prompt name"),
+                        ));
+                    }
+                };
+                // `prompt_descriptor` is total over `SilverWavePromptId` and
+                // `get_prompt` with no arguments renders the default
+                // `algorave` style, so this dispatch arm has no reachable
+                // error case; build the payload from the descriptor directly.
+                let desc = Self::prompt_descriptor(pid);
+                Ok(Self::jsonrpc_ok(
+                    &id,
+                    &format!(
+                        "{{\"description\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":{{\"type\":\"text\",\"text\":\"{}\"}}}}]}}",
+                        Self::json_escape(&desc.name),
+                        Self::json_escape(&format!("{} (style=algorave)", desc.description))
+                    ),
+                ))
+            }
+            "tools/call" => {
+                let name = Self::json_get_string(trimmed, "name").unwrap_or_default();
+                let result = self.dispatch_tool_call(&name, trimmed);
+                match result {
+                    Ok(text) => Ok(Self::jsonrpc_ok(
+                        &id,
+                        &format!(
+                            "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":false}}",
+                            Self::json_escape(&text)
+                        ),
+                    )),
+                    Err(e) => Ok(Self::jsonrpc_err(&id, &e)),
+                }
+            }
+            _ => Ok(Self::jsonrpc_err(
+                &id,
+                &McpProtocolError::new(
+                    ERR_METHOD_NOT_FOUND,
+                    format!("Unknown JSON-RPC method: {}", method),
+                ),
+            )),
+        }
+    }
+
+    fn http_header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn http_bearer_authorized(header: Option<&str>, token: &str) -> bool {
+        let Some(header) = header else {
+            return false;
+        };
+        let bytes = header.as_bytes();
+        if bytes.len() < 7
+            || !header
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Bearer"))
+            || bytes[6] != b' '
         {
-            return Ok(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"capabilities\":{{\"tools\":{{\"count\":{}}},\"resources\":{{\"subscribe\":true,\"listChanged\":true,\"count\":{}}},\"prompts\":{{\"listChanged\":false,\"count\":5}}}}}}}}",
-                MCP_ALL_42_TOOL_NAMES.len(),
-                MCP_RESOURCE_URIS.len()
+            return false;
+        }
+        header[7..].trim() == token
+    }
+
+    /// Writes one complete HTTP/1.1 response (`Content-Length` +
+    /// `Connection: close`), flushes, and half-closes the write side.
+    fn http_send_response(
+        stream: &mut TcpStream,
+        status: &str,
+        content_type: Option<&str>,
+        cors_origin: Option<&str>,
+        extra_headers: &[String],
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(ct) = content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        for extra in extra_headers {
+            head.push_str(extra);
+            head.push_str("\r\n");
+        }
+        if let Some(origin) = cors_origin {
+            head.push_str(&format!(
+                "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"
             ));
+        }
+        head.push_str("\r\n");
+        // Single propagation point: callers already discard connection
+        // failures (`let _ = ...` / `is_err()`), so the socket error is
+        // returned directly instead of mapping it for nobody.
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(body))
+            .and_then(|()| stream.flush())?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
+    }
+
+    /// Handles exactly one HTTP connection on the HTTP+SSE transport.
+    /// Connection-level failures are swallowed so one bad client cannot
+    /// stop the accept loop; the loop itself ends only on accept errors.
+    fn handle_http_connection(
+        &mut self,
+        stream: TcpStream,
+        endpoint_path: &str,
+        bearer_token: Option<&str>,
+        allowed_origins: &[String],
+    ) {
+        self.handle_http_connection_with_clone(
+            stream,
+            endpoint_path,
+            bearer_token,
+            allowed_origins,
+            |stream| stream.try_clone(),
+        );
+    }
+
+    /// [`Self::handle_http_connection`] with the stream-clone step
+    /// injected, so a test can force the clone-failure early return
+    /// (a real `TcpStream::try_clone` failure is not producible on a
+    /// freshly accepted socket without exhausting OS handles).
+    fn handle_http_connection_with_clone<F>(
+        &mut self,
+        stream: TcpStream,
+        endpoint_path: &str,
+        bearer_token: Option<&str>,
+        allowed_origins: &[String],
+        clone_stream: F,
+    ) where
+        F: FnOnce(&TcpStream) -> std::io::Result<TcpStream>,
+    {
+        let read_stream = match clone_stream(&stream) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut reader = BufReader::new(read_stream);
+        let mut writer = stream;
+
+        // Request line (tolerating leading blank lines, per HTTP practice).
+        let mut request_line = String::new();
+        loop {
+            request_line.clear();
+            // EOF and a read error both end the connection: there is
+            // no request left to answer on this socket.
+            match reader.read_line(&mut request_line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if request_line.trim().is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            let _ = Self::http_send_response(&mut writer, "400 Bad Request", None, None, &[], &[]);
+            return;
+        }
+        let method = parts[0].to_string();
+        let raw_path = parts[1].to_string();
+
+        // Header block, terminated by a blank line (or EOF). A read
+        // error ends the block exactly like EOF: whatever headers
+        // arrived are what the request is judged on.
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            // One exit condition for EOF, a read error, and the blank
+            // line that terminates the header block.
+            let has_header = reader.read_line(&mut line).is_ok()
+                && !line.trim_end_matches(['\r', '\n']).is_empty();
+            if !has_header {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            headers.extend(
+                trimmed
+                    .split_once(':')
+                    .map(|(name, value)| (name.trim().to_string(), value.trim().to_string())),
+            );
+        }
+        let content_length = Self::http_header_value(&headers, "Content-Length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let cors_origin = Self::http_header_value(&headers, "Origin")
+            .filter(|o| allowed_origins.iter().any(|a| a == "*" || a == o));
+        let cors_ref = cors_origin.as_deref();
+        let connection_close = Self::http_header_value(&headers, "Connection")
+            .map(|c| c.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
+            .unwrap_or(false);
+
+        // CORS preflight: always answered, never authenticated.
+        if method == "OPTIONS" {
+            let _ =
+                Self::http_send_response(&mut writer, "204 No Content", None, cors_ref, &[], &[]);
+            return;
+        }
+        if method != "GET" && method != "POST" {
+            let _ = Self::http_send_response(
+                &mut writer,
+                "405 Method Not Allowed",
+                None,
+                cors_ref,
+                &[],
+                &[],
+            );
+            return;
+        }
+
+        // Read the POST body up front (before auth/path rejection) so the
+        // announced bytes are consumed even when the request is refused.
+        let mut request_body: Vec<u8> = Vec::new();
+        if method == "POST" {
+            request_body.resize(content_length, 0);
+            if reader.read_exact(&mut request_body).is_err() {
+                let _ = Self::http_send_response(
+                    &mut writer,
+                    "400 Bad Request",
+                    None,
+                    cors_ref,
+                    &[],
+                    &[],
+                );
+                return;
+            }
+        }
+
+        if let Some(token) = bearer_token {
+            let auth = Self::http_header_value(&headers, "Authorization");
+            if !Self::http_bearer_authorized(auth.as_deref(), token) {
+                let _ = Self::http_send_response(
+                    &mut writer,
+                    "401 Unauthorized",
+                    None,
+                    cors_ref,
+                    &[],
+                    &[],
+                );
+                return;
+            }
+        }
+
+        let path = raw_path.split('?').next().unwrap_or("").to_string();
+
+        if method == "POST" {
+            if path != endpoint_path {
+                let _ = Self::http_send_response(
+                    &mut writer,
+                    "404 Not Found",
+                    None,
+                    cors_ref,
+                    &[],
+                    &[],
+                );
+                return;
+            }
+            let body_text = String::from_utf8_lossy(&request_body);
+            match self.handle_jsonrpc_payload("http-client", &body_text) {
+                Ok(text) => {
+                    let _ = Self::http_send_response(
+                        &mut writer,
+                        "200 OK",
+                        Some("application/json"),
+                        cors_ref,
+                        &[],
+                        text.as_bytes(),
+                    );
+                }
+                Err(e) => {
+                    let text = Self::jsonrpc_err("null", &e);
+                    let _ = Self::http_send_response(
+                        &mut writer,
+                        "400 Bad Request",
+                        Some("application/json"),
+                        cors_ref,
+                        &[],
+                        text.as_bytes(),
+                    );
+                }
+            }
+            return;
+        }
+
+        // GET: Server-Sent Events stream on the endpoint (or `/events`).
+        if path != endpoint_path && path != "/events" {
+            let _ =
+                Self::http_send_response(&mut writer, "404 Not Found", None, cors_ref, &[], &[]);
+            return;
+        }
+        let event = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\",\"params\":{}}\n\n";
+        let extra = vec!["Cache-Control: no-cache".to_string()];
+        let sent = Self::http_send_response(
+            &mut writer,
+            "200 OK",
+            Some("text/event-stream"),
+            cors_ref,
+            &extra,
+            event.as_bytes(),
+        );
+        if sent.is_err() || connection_close {
+            return;
+        }
+        // Keep the stream open, discarding input, until the client
+        // disconnects or sends a chunk containing `quit`.
+        let mut buf = [0u8; 1024];
+        loop {
+            // EOF and a read error both mean the client is gone.
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if String::from_utf8_lossy(&buf[..n]).contains("quit") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blocking HTTP/1.1 + Server-Sent Events transport (`07-SPEC` §1.4):
+    /// accepts one connection at a time on `bind` and serves until the
+    /// listener itself fails to accept. `POST <endpoint_path>` dispatches
+    /// JSON-RPC through [`Self::handle_jsonrpc_payload`] under the
+    /// `http-client` identity; `GET` on the endpoint (or `/events`) opens
+    /// the event stream. Bearer auth and CORS follow the module contract.
+    pub fn serve_http_sse(
+        &mut self,
+        bind: std::net::SocketAddr,
+        endpoint_path: &str,
+        bearer_token: Option<&str>,
+        allowed_origins: &[String],
+    ) -> Result<(), McpProtocolError> {
+        let listener = TcpListener::bind(bind).map_err(|e| {
+            McpProtocolError::new(
+                ERR_EXTERNAL_IO,
+                format!("failed to bind HTTP-SSE listener on {bind}: {e}"),
+            )
+        })?;
+        loop {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    self.handle_http_connection(
+                        stream,
+                        endpoint_path,
+                        bearer_token,
+                        allowed_origins,
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(McpProtocolError::new(
+                        ERR_EXTERNAL_IO,
+                        format!("HTTP-SSE accept failed: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn dispatch_tool_call(&mut self, name: &str, raw: &str) -> Result<String, McpProtocolError> {
+        let s = |k: &str| Self::json_get_string(raw, k);
+        let b = |k: &str| Self::json_get_bool(raw, k);
+        let f = |k: &str| Self::json_get_f64(raw, k);
+        let u = |k: &str| Self::json_get_u64(raw, k);
+        match name {
+            "get_clock_snapshot" => {
+                let r = self.get_clock_snapshot(GetClockSnapshotRequest {})?;
+                return Ok(format!(
+                    "{{\"is_playing\":{},\"cps\":{:.6},\"bpm\":{:.3},\"cycle_f64\":{:.6}}}",
+                    r.is_playing, r.cps, r.bpm, r.cycle_f64
+                ));
+            }
+            "set_cps" => {
+                let r = self.set_cps(SetCpsRequest {
+                    cps: f("cps").unwrap_or(self.cps),
+                    ramp_cycles: f("ramp_cycles"),
+                })?;
+                return Ok(format!("{{\"cps\":{:.6},\"bpm\":{:.3}}}", r.cps, r.bpm));
+            }
+            "set_bpm" => {
+                let r = self.set_bpm(SetBpmRequest {
+                    bpm: f("bpm").unwrap_or(120.0),
+                    beats_per_cycle: f("beats_per_cycle"),
+                    ramp_cycles: f("ramp_cycles"),
+                })?;
+                return Ok(format!("{{\"bpm\":{:.3},\"cps\":{:.6}}}", r.bpm, r.cps));
+            }
+            "hush" => {
+                let r = self.hush(HushRequest {
+                    quantize: crate::QuantizeGrid::Immediate,
+                    release_solo_and_mute: b("release_solo_and_mute").unwrap_or(false),
+                })?;
+                return Ok(format!("{{\"silenced\":{}}}", r.silenced_streams.len()));
+            }
+            "panic" => {
+                let r = self.panic(PanicRequest {
+                    send_midi_all_notes_off: b("send_midi_all_notes_off").unwrap_or(true),
+                    clear_delay_reverb_tails: b("clear_delay_reverb_tails").unwrap_or(true),
+                })?;
+                return Ok(format!(
+                    "{{\"killed_voices\":{},\"cleared_orbits\":{},\"midi_ports_flushed\":{}}}",
+                    r.killed_voices, r.cleared_orbits, r.midi_ports_flushed
+                ));
+            }
+            "list_sliders" => {
+                let r = self.list_sliders(ListSlidersRequest {})?;
+                return Ok(format!(
+                    "{{\"buffer_revision\":{},\"count\":{}}}",
+                    r.buffer_revision,
+                    r.sliders.len()
+                ));
+            }
+            "list_sample_banks" => {
+                let req = ListSampleBanksRequest {
+                    filter_prefix: s("filter_prefix"),
+                    include_variants: b("include_variants").unwrap_or(false),
+                };
+                let r = self.list_sample_banks(req)?;
+                return Ok(format!("{{\"banks\":{}}}", r.banks.len()));
+            }
+            "list_midi_ports" => {
+                let r = self.list_midi_ports(ListMidiPortsRequest {})?;
+                return Ok(format!(
+                    "{{\"inputs\":{},\"outputs\":{}}}",
+                    r.inputs.len(),
+                    r.outputs.len()
+                ));
+            }
+            "run_doctor" => {
+                let req = RunDoctorRequest {
+                    run_audio_loopback_probe: b("run_audio_loopback_probe").unwrap_or(false),
+                };
+                let r = self.run_doctor(req)?;
+                return Ok(format!(
+                    "{{\"overall_healthy\":{},\"checks\":{}}}",
+                    r.overall_healthy,
+                    r.checks.len()
+                ));
+            }
+            "get_control_state" => {
+                let r = self.get_control_state(GetControlStateRequest { keys: None })?;
+                return Ok(format!("{{\"count\":{}}}", r.entries.len()));
+            }
+            "evaluate_buffer" => {
+                let r = self.evaluate_buffer(EvaluateBufferRequest {
+                    code: s("code"),
+                    sync_to_editor: b("sync_to_editor").unwrap_or(false),
+                    expected_revision: u("expected_revision"),
+                    quantize: crate::QuantizeGrid::Immediate,
+                    auto_start_clock: b("auto_start_clock").unwrap_or(false),
+                })?;
+                return Ok(format!(
+                    "{{\"revision\":{},\"active_streams\":{},\"diagnostics\":{}}}",
+                    r.revision,
+                    r.active_streams.len(),
+                    r.diagnostics.len()
+                ));
+            }
+            "validate_syntax" => {
+                let req = ValidateSyntaxRequest {
+                    code: s("code").unwrap_or_else(|| self.hub.buffer_code.clone()),
+                    verify_sample_banks: b("verify_sample_banks").unwrap_or(false),
+                };
+                let r = self.validate_syntax(req)?;
+                return Ok(format!(
+                    "{{\"valid\":{},\"diagnostics\":{}}}",
+                    r.valid,
+                    r.diagnostics.len()
+                ));
+            }
+            "encode_share_url" => {
+                let r = self.encode_share_url(EncodeShareUrlRequest {
+                    code: s("code"),
+                    base_url: s("base_url").unwrap_or_else(|| "https://strudel.cc/".to_string()),
+                    include_session_metadata: b("include_session_metadata").unwrap_or(false),
+                })?;
+                return Ok(format!("{{\"payload_bytes\":{}}}", r.payload_bytes));
+            }
+            "decode_share_url" => {
+                let req = DecodeShareUrlRequest {
+                    share_url: s("share_url").unwrap_or_default(),
+                };
+                let r = self.decode_share_url(req)?;
+                return Ok(format!("{{\"code_len\":{}}}", r.code.len()));
+            }
+            "set_beats_per_cycle" => {
+                let r = self.set_beats_per_cycle(SetBeatsPerCycleRequest {
+                    beats_per_cycle: f("beats_per_cycle").unwrap_or(self.beats_per_cycle),
+                    preserve_bpm: b("preserve_bpm").unwrap_or(true),
+                })?;
+                return Ok(format!("{{\"beats_per_cycle\":{:.3}}}", r.beats_per_cycle));
+            }
+            "evaluate_block" => {
+                let r = self.evaluate_block(EvaluateBlockRequest {
+                    cursor_line: u("cursor_line").map(|v| v as u32),
+                    line_range: None,
+                    byte_range: None,
+                    target_stream_override: s("target_stream_override"),
+                    quantize: crate::QuantizeGrid::Immediate,
+                })?;
+                return Ok(format!(
+                    "{{\"buffer_revision\":{},\"target_stream\":\"{}\"}}",
+                    r.buffer_revision,
+                    Self::json_escape(&r.target_stream)
+                ));
+            }
+            "parse_mini_notation" => {
+                let req = ParseMiniNotationRequest {
+                    notation: s("notation").unwrap_or_default(),
+                    base_byte_offset: u("base_byte_offset").unwrap_or(0) as usize,
+                    base_line: u("base_line").unwrap_or(1) as u32,
+                    base_col: u("base_col").unwrap_or(1) as u32,
+                };
+                let r = self.parse_mini_notation(req)?;
+                return Ok(format!(
+                    "{{\"leaf_spans\":{},\"implied_steps_per_cycle\":\"{}\"}}",
+                    r.leaf_spans.len(),
+                    r.implied_steps_per_cycle
+                ));
+            }
+            "query_pattern_arc" => {
+                let req = QueryPatternArcRequest {
+                    pattern_code: s("pattern_code"),
+                    stream_id: s("stream_id"),
+                    begin_cycle: Self::rational_from_json(raw, "begin_cycle", 0),
+                    end_cycle: Self::rational_from_json(raw, "end_cycle", 1),
+                    max_events: u("max_events").unwrap_or(64) as u32,
+                    deterministic_seed: u("deterministic_seed").unwrap_or(0),
+                };
+                let r = self.query_pattern_arc(req)?;
+                return Ok(format!(
+                    "{{\"total_events\":{},\"truncated\":{},\"returned_events\":{}}}",
+                    r.total_events,
+                    r.truncated,
+                    r.events.len()
+                ));
+            }
+            "set_stream" => {
+                let r = self.set_stream(SetStreamRequest {
+                    stream_id: s("stream_id").unwrap_or_else(|| "d1".to_string()),
+                    pattern_code: s("pattern_code").unwrap_or_default(),
+                    orbit: u("orbit").map(|v| v as u8),
+                    quantize: crate::QuantizeGrid::Immediate,
+                    sync_to_editor: b("sync_to_editor").unwrap_or(false),
+                })?;
+                return Ok(format!(
+                    "{{\"stream_id\":\"{}\",\"orbit\":{},\"buffer_revision\":{}}}",
+                    Self::json_escape(&r.stream_id),
+                    r.orbit,
+                    r.buffer_revision
+                ));
+            }
+            "transition_stream" => {
+                let kind = s("transition_kind").unwrap_or_else(|| "xfade".to_string());
+                let cycles = f("cycles").unwrap_or(1.0);
+                let transition = match kind.as_str() {
+                    "clutch" => TidalTransitionSpec::Clutch { cycles },
+                    "anticipate" => TidalTransitionSpec::Anticipate { cycles },
+                    "interpolate" => TidalTransitionSpec::Interpolate { cycles },
+                    "jump" => TidalTransitionSpec::Jump,
+                    "jump_in" => TidalTransitionSpec::JumpIn {
+                        cycles: cycles.max(0.0) as u32,
+                    },
+                    "jump_mod" => TidalTransitionSpec::JumpMod {
+                        modulo: u("modulo").unwrap_or(4) as u32,
+                        offset: u("offset").unwrap_or(0) as u32,
+                    },
+                    "histpan" => TidalTransitionSpec::Histpan {
+                        pan_slots: u("pan_slots").unwrap_or(8) as u8,
+                    },
+                    "wait" => TidalTransitionSpec::Wait {
+                        delay_cycles: cycles,
+                    },
+                    "wash" => TidalTransitionSpec::Wash {
+                        wash_expr: s("wash_expr").unwrap_or_default(),
+                        in_cycles: cycles,
+                        out_cycles: f("out_cycles").unwrap_or(cycles),
+                    },
+                    "mortal" => TidalTransitionSpec::Mortal {
+                        lifespan_cycles: cycles,
+                        degrade_cycles: f("degrade_cycles").unwrap_or(0.0),
+                    },
+                    _ => TidalTransitionSpec::Xfade { cycles },
+                };
+                let r = self.transition_stream(TransitionStreamRequest {
+                    stream_id: s("stream_id").unwrap_or_else(|| "d1".to_string()),
+                    new_pattern_code: s("new_pattern_code").unwrap_or_default(),
+                    transition,
+                    sync_to_editor: b("sync_to_editor").unwrap_or(false),
+                })?;
+                return Ok(format!(
+                    "{{\"stream_id\":\"{}\",\"transition_kind\":\"{}\",\"buffer_revision\":{}}}",
+                    Self::json_escape(&r.stream_id),
+                    Self::json_escape(&r.transition_kind),
+                    r.buffer_revision
+                ));
+            }
+            "mute_stream" | "unmute_stream" | "solo_stream" | "unsolo_stream" => {
+                let stream_ids = Self::json_get_string_list(raw, "stream_ids")
+                    .or_else(|| s("stream_id").map(|v| vec![v]))
+                    .unwrap_or_else(|| vec!["d1".to_string()]);
+                let req = StreamToggleRequest {
+                    stream_ids,
+                    quantize: crate::QuantizeGrid::Immediate,
+                };
+                let r = match name {
+                    "mute_stream" => self.mute_stream(req)?,
+                    "unmute_stream" => self.unmute_stream(req)?,
+                    "solo_stream" => self.solo_stream(req)?,
+                    _ => self.unsolo_stream(req)?,
+                };
+                let states = r
+                    .streams
+                    .iter()
+                    .map(|st| {
+                        format!(
+                            "{{\"stream_id\":\"{}\",\"muted\":{},\"soloed\":{},\"effectively_audible\":{}}}",
+                            Self::json_escape(&st.stream_id),
+                            st.muted,
+                            st.soloed,
+                            st.effectively_audible
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok(format!("{{\"streams\":[{}]}}", states));
+            }
+            "nudge_clock" => {
+                let r = self.nudge_clock(NudgeClockRequest {
+                    phase_delta_cycles: f("phase_delta_cycles"),
+                    offset_ms: f("offset_ms"),
+                    slew_duration_ms: f("slew_duration_ms").unwrap_or(0.0),
+                })?;
+                return Ok(format!("{{\"cycle_f64\":{:.6}}}", r.cycle_f64));
+            }
+            "configure_ableton_link" => {
+                let r = self.configure_ableton_link(ConfigureAbletonLinkRequest {
+                    enabled: b("enabled").unwrap_or(false),
+                    quantum_beats: f("quantum_beats"),
+                    start_stop_sync: b("start_stop_sync"),
+                    latency_offset_ms: f("latency_offset_ms"),
+                })?;
+                return Ok(format!(
+                    "{{\"enabled\":{},\"quantum_beats\":{:.3},\"num_peers\":{}}}",
+                    r.enabled, r.quantum_beats, r.num_peers
+                ));
+            }
+            "update_slider" => {
+                let r = self.update_slider(UpdateSliderRequest {
+                    widget_id: s("widget_id").unwrap_or_else(|| "slider:0".to_string()),
+                    value: f("value").unwrap_or(0.0),
+                    patch_source_in_place: b("patch_source_in_place").unwrap_or(false),
+                    slew_ms: f("slew_ms").unwrap_or(0.0),
+                    expected_revision: u("expected_revision"),
+                })?;
+                return Ok(format!(
+                    "{{\"widget_id\":\"{}\",\"clamped_value\":{:.6},\"new_buffer_revision\":{}}}",
+                    Self::json_escape(&r.widget_id),
+                    r.clamped_value,
+                    r.new_buffer_revision
+                ));
+            }
+            "set_control_state" => {
+                let mut controls = BTreeMap::new();
+                if let Some(key) = s("key") {
+                    let value = if let Some(v) = f("value") {
+                        ControlValue::Float(v)
+                    } else if let Some(v) = b("value") {
+                        ControlValue::Bool(v)
+                    } else {
+                        ControlValue::Text(s("value").unwrap_or_default())
+                    };
+                    controls.insert(key, value);
+                }
+                let r = self.set_control_state(SetControlStateRequest {
+                    controls,
+                    slew_ms: f("slew_ms").unwrap_or(0.0),
+                })?;
+                return Ok(format!("{{\"updated\":{}}}", r.updated_keys.len()));
+            }
+            "load_sample_source" => {
+                let source = s("source").unwrap_or_default();
+                let descriptor = match s("source_kind").as_deref() {
+                    Some("github_repo") => SampleSourceDescriptor::GitHubRepo {
+                        owner_repo: source,
+                        git_ref: s("git_ref"),
+                        subpath: s("subpath"),
+                    },
+                    Some("soundfont2") => SampleSourceDescriptor::SoundFont2 {
+                        path: PathBuf::from(source),
+                        bank_prefix: s("bank_prefix"),
+                    },
+                    Some("strudel_json_manifest") => SampleSourceDescriptor::StrudelJsonManifest {
+                        url_or_path: source,
+                    },
+                    _ => SampleSourceDescriptor::LocalDirectory {
+                        path: PathBuf::from(source),
+                    },
+                };
+                let r = self.load_sample_source(LoadSampleSourceRequest {
+                    source: descriptor,
+                    bank_prefix: s("bank_prefix"),
+                    eager_decode: b("eager_decode").unwrap_or(false),
+                })?;
+                return Ok(format!(
+                    "{{\"registered_banks\":{},\"total_samples_registered\":{}}}",
+                    r.registered_banks.len(),
+                    r.total_samples_registered
+                ));
+            }
+            "configure_orbit" => {
+                let r = self.configure_orbit(ConfigureOrbitRequest {
+                    orbit_index: u("orbit_index").or_else(|| u("orbit")).unwrap_or(0) as u8,
+                    gain_db: f("gain_db"),
+                    pan: f("pan"),
+                    muted: b("muted"),
+                    reverb_room: f("reverb_room"),
+                    reverb_size: f("reverb_size"),
+                    reverb_ir_sample: s("reverb_ir_sample"),
+                    delay_send: f("delay_send"),
+                    delay_time_sec: f("delay_time_sec"),
+                    delay_feedback: f("delay_feedback"),
+                    duck_target_orbit: u("duck_target_orbit").map(|v| v as u8),
+                    duck_attack_sec: f("duck_attack_sec"),
+                    duck_depth: f("duck_depth"),
+                    output_channel_pair: u("output_channel_pair").map(|v| (v as u16, v as u16 + 1)),
+                })?;
+                return Ok(format!(
+                    "{{\"orbit_index\":{},\"gain_db\":{:.3},\"pan\":{:.3},\"muted\":{}}}",
+                    r.orbit.orbit_index, r.orbit.gain_db, r.orbit.pan, r.orbit.muted
+                ));
+            }
+            "get_orbit_telemetry" => {
+                let req = GetOrbitTelemetryRequest {
+                    orbit_indices: u("orbit").map(|v| vec![v as u8]),
+                };
+                let r = self.get_orbit_telemetry(req)?;
+                return Ok(format!(
+                    "{{\"dsp_cpu_load_percent\":{:.3},\"total_active_voices\":{},\"orbits\":{}}}",
+                    r.dsp_cpu_load_percent,
+                    r.total_active_voices,
+                    r.orbits.len()
+                ));
+            }
+            "configure_midi_map" => {
+                let target_kind = match s("target_kind").as_deref() {
+                    Some("hush_trigger") => MidiMappingTarget::HushTrigger,
+                    Some("tap_tempo") => MidiMappingTarget::TapTempo,
+                    Some("stream_mute_toggle") => MidiMappingTarget::StreamMuteToggle {
+                        stream_id: s("stream_id").unwrap_or_else(|| "d1".to_string()),
+                    },
+                    Some("stream_solo_toggle") => MidiMappingTarget::StreamSoloToggle {
+                        stream_id: s("stream_id").unwrap_or_else(|| "d1".to_string()),
+                    },
+                    Some("slider_widget") => MidiMappingTarget::SliderWidget {
+                        widget_id: s("widget_id").unwrap_or_else(|| "slider:0".to_string()),
+                    },
+                    _ => MidiMappingTarget::ControlState {
+                        key: s("control_name").unwrap_or_else(|| "gain".to_string()),
+                    },
+                };
+                let r = self.configure_midi_map(ConfigureMidiMapRequest {
+                    mapping_id: s("mapping_id").unwrap_or_else(|| "map:0".to_string()),
+                    input_port_id: s("input_port_id").unwrap_or_default(),
+                    channel: u("channel").map(|v| v as u8),
+                    cc_or_note: u("cc_or_note").unwrap_or(0) as u8,
+                    is_note_trigger: b("is_note_trigger").unwrap_or(false),
+                    target_kind,
+                    range_min: f("range_min").unwrap_or(0.0),
+                    range_max: f("range_max").unwrap_or(1.0),
+                })?;
+                return Ok(format!(
+                    "{{\"mapping_id\":\"{}\",\"active_mappings_count\":{}}}",
+                    Self::json_escape(&r.mapping_id),
+                    r.active_mappings_count
+                ));
+            }
+            "send_midi_command" => {
+                let command = match s("command").as_deref() {
+                    Some("note_on") => MidiOutboundCommand::NoteOn {
+                        note: u("note").unwrap_or(60) as u8,
+                        velocity: u("velocity").unwrap_or(100) as u8,
+                        duration_cycles: f("duration_cycles"),
+                    },
+                    Some("note_off") => MidiOutboundCommand::NoteOff {
+                        note: u("note").unwrap_or(60) as u8,
+                        velocity: u("velocity").unwrap_or(0) as u8,
+                    },
+                    Some("control_change") => MidiOutboundCommand::ControlChange {
+                        cc: u("cc").unwrap_or(0) as u8,
+                        value: u("cc_value").unwrap_or(0) as u8,
+                    },
+                    Some("program_change") => MidiOutboundCommand::ProgramChange {
+                        program: u("program").unwrap_or(0) as u8,
+                    },
+                    Some("pitch_bend") => MidiOutboundCommand::PitchBend {
+                        value_14bit: u("value_14bit").unwrap_or(8192) as u16,
+                    },
+                    Some("clock_start") => MidiOutboundCommand::ClockStart,
+                    Some("clock_stop") => MidiOutboundCommand::ClockStop,
+                    Some("clock_continue") => MidiOutboundCommand::ClockContinue,
+                    _ => MidiOutboundCommand::ClockStop,
+                };
+                let r = self.send_midi_command(SendMidiCommandRequest {
+                    output_port_id: s("output_port_id").unwrap_or_default(),
+                    channel: u("channel").unwrap_or(0) as u8,
+                    command,
+                    schedule_at_cycle: None,
+                })?;
+                return Ok(format!(
+                    "{{\"dispatched\":{},\"scheduled_cycle\":\"{}\"}}",
+                    r.dispatched, r.scheduled_cycle
+                ));
+            }
+            "configure_osc_target" => {
+                let r = self.configure_osc_target(ConfigureOscTargetRequest {
+                    target_name: s("target_name").unwrap_or_else(|| "default".to_string()),
+                    enabled: b("enabled").unwrap_or(true),
+                    host: s("host").unwrap_or_else(|| "127.0.0.1".to_string()),
+                    port: u("port").unwrap_or(57120) as u16,
+                    address_path: s("address_path").unwrap_or_else(|| "/dirt/play".to_string()),
+                    lookahead_latency_ms: f("lookahead_latency_ms").unwrap_or(0.0),
+                    superdirt_compatible: b("superdirt_compatible").unwrap_or(true),
+                })?;
+                return Ok(format!(
+                    "{{\"target_name\":\"{}\",\"active\":{},\"endpoint\":\"{}\"}}",
+                    Self::json_escape(&r.target_name),
+                    r.active,
+                    Self::json_escape(&r.endpoint)
+                ));
+            }
+            "load_csound_orc" => {
+                let r = self.load_csound_orc(LoadCsoundOrcRequest {
+                    orc_code: s("orc_code"),
+                    orc_file_path: s("orc_file_path").map(PathBuf::from),
+                })?;
+                return Ok(format!(
+                    "{{\"compiled_successfully\":{},\"registered_instruments\":{}}}",
+                    r.compiled_successfully,
+                    r.registered_instruments.len()
+                ));
+            }
+            "capture_visualizer_frame" => {
+                let kind = match s("kind").as_deref() {
+                    Some("punchcard") => VisualizerKind::Punchcard,
+                    Some("spiral") => VisualizerKind::Spiral,
+                    Some("scope") => VisualizerKind::Scope,
+                    Some("pitchwheel") => VisualizerKind::Pitchwheel,
+                    Some("spectrum") => VisualizerKind::Spectrum,
+                    _ => VisualizerKind::Pianoroll,
+                };
+                let format = match s("format").as_deref() {
+                    Some("svg") => VisualizerOutputFormat::Svg,
+                    Some("png_base64") => VisualizerOutputFormat::PngBase64,
+                    _ => VisualizerOutputFormat::DrawAstJson,
+                };
+                let req = CaptureVisualizerFrameRequest {
+                    kind,
+                    format,
+                    stream_id: s("stream_id"),
+                    window_cycles: f("window_cycles").unwrap_or(1.0),
+                    width_px: u("width_px").unwrap_or(640) as u32,
+                    height_px: u("height_px").unwrap_or(360) as u32,
+                };
+                let r = self.capture_visualizer_frame(req)?;
+                return Ok(format!(
+                    "{{\"playhead_cycle\":\"{}\",\"draw_commands\":{},\"has_svg\":{},\"has_png\":{}}}",
+                    r.playhead_cycle,
+                    r.draw_commands.as_ref().map_or(0, |v| v.len()),
+                    r.svg_markup.is_some(),
+                    r.png_base64.is_some()
+                ));
+            }
+            "read_audio_telemetry" => {
+                let req = ReadAudioTelemetryRequest {
+                    orbit_index: u("orbit_index").map(|v| v as u8),
+                    fft_bins: u("fft_bins").unwrap_or(64) as u16,
+                };
+                let r = self.read_audio_telemetry(req)?;
+                return Ok(format!(
+                    "{{\"sample_frame\":{},\"rms_dbfs_l\":{:.3},\"rms_dbfs_r\":{:.3},\"integrated_lufs\":{:.3}}}",
+                    r.sample_frame, r.rms_dbfs_l, r.rms_dbfs_r, r.mix_diagnostic.integrated_lufs
+                ));
+            }
+            "export_audio" => {
+                let format = match s("format").as_deref() {
+                    Some("wav24") => AudioExportFormat::WavPcm24,
+                    Some("wav32" | "wavfloat32") => AudioExportFormat::WavFloat32,
+                    Some("flac16") => AudioExportFormat::Flac16,
+                    Some("flac24") => AudioExportFormat::Flac24,
+                    _ => AudioExportFormat::WavPcm16,
+                };
+                let r = self.export_audio(ExportAudioRequest {
+                    output_path: PathBuf::from(
+                        s("output_path").unwrap_or_else(|| "silverwave-export.wav".to_string()),
+                    ),
+                    format,
+                    code_override: s("code_override"),
+                    cycles: f("cycles"),
+                    duration_seconds: f("duration_seconds"),
+                    sample_rate: u("sample_rate").unwrap_or(48_000) as u32,
+                    split_orbit_stems: b("split_orbit_stems").unwrap_or(false),
+                    normalize_lufs: f("normalize_lufs").map(|v| v as f32),
+                })?;
+                return Ok(format!(
+                    "{{\"rendered_frames\":{},\"written_files\":{},\"duration_seconds\":{:.3}}}",
+                    r.rendered_frames,
+                    r.written_files.len(),
+                    r.duration_seconds
+                ));
+            }
+            "set_crossfader_scene" => {
+                let r = self.set_crossfader_scene(SetCrossfaderSceneRequest {
+                    scene_a_id: u("scene_a_id").map(|v| v as u8),
+                    scene_b_id: u("scene_b_id").map(|v| v as u8),
+                    xfader_position: f("xfader_position")
+                        .or_else(|| f("position"))
+                        .unwrap_or(0.5) as f32,
+                    slew_ms: f("slew_ms").unwrap_or(0.0),
+                })?;
+                return Ok(format!("{{\"cycle_f64\":{:.6}}}", r.cycle_f64));
+            }
+            "trigger_looper_freeze" => {
+                let r = self.trigger_looper_freeze(TriggerLooperFreezeRequest {
+                    enabled: b("enabled").unwrap_or(true),
+                    freeze_cycles: Self::rational_from_json(raw, "freeze_cycles", 1),
+                    target_orbit: u("target_orbit").map(|v| v as u8),
+                })?;
+                return Ok(format!("{{\"cycle_f64\":{:.6}}}", r.cycle_f64));
+            }
+            "set_fill_latch" => {
+                let r = self.set_fill_latch(SetFillLatchRequest {
+                    fill_active: b("fill_active").or_else(|| b("active")).unwrap_or(false),
+                    quantize: crate::QuantizeGrid::Immediate,
+                })?;
+                return Ok(format!("{{\"is_playing\":{}}}", r.is_playing));
+            }
+            "render_video" => {
+                let r = self.render_video(RenderVideoRequest {
+                    output_path: PathBuf::from(
+                        s("output_path").unwrap_or_else(|| "silverwave.mp4".to_string()),
+                    ),
+                    preset: s("preset").unwrap_or_else(|| "vertical_1080x1920".to_string()),
+                    fps: u("fps").unwrap_or(30) as u16,
+                    cycles: f("cycles").unwrap_or(1.0),
+                    embed_qr_permalink: b("embed_qr_permalink").unwrap_or(false),
+                })?;
+                return Ok(format!(
+                    "{{\"written_files\":{},\"rendered_frames\":{},\"duration_seconds\":{:.3}}}",
+                    r.written_files.len(),
+                    r.rendered_frames,
+                    r.duration_seconds
+                ));
+            }
+            _ => {}
         }
         Err(McpProtocolError::new(
             ERR_METHOD_NOT_FOUND,
-            "Unknown JSON-RPC method",
+            format!("Unknown tool: {}", name),
         ))
     }
 
@@ -274,7 +2309,20 @@ impl SilverWaveMcpServer {
             if let Some(close_rel) = code[val_start..].find(')') {
                 let call_end = val_start + close_rel + 1;
                 let inside = &code[val_start..val_start + close_rel];
-                let first_arg = inside.split(',').next().unwrap_or("0.5");
+                let mut args = inside.split(',');
+                let first_arg = args.next().unwrap_or("0.5");
+                let min = args
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let max = args
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(1.0);
+                let step = args
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .or(Some(0.01));
                 let val_end = val_start + first_arg.len();
                 let val = first_arg.trim().parse::<f64>().unwrap_or(0.5);
                 out.push(SliderWidgetDescriptor {
@@ -282,9 +2330,9 @@ impl SilverWaveMcpServer {
                     index_in_buffer: idx,
                     label: Some(format!("slider_{}", idx)),
                     value: val,
-                    min: 0.0,
-                    max: 1.0,
-                    step: Some(0.01),
+                    min,
+                    max,
+                    step,
                     call_span: SourceSpan {
                         start_byte: call_start,
                         end_byte: call_end,
@@ -775,6 +2823,8 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
 
     fn set_cps(&mut self, req: SetCpsRequest) -> Result<ClockSnapshotResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_finite(req.cps, "cps")?;
+        Self::ensure_optional_finite(req.ramp_cycles, "ramp_cycles")?;
         self.cps = req.cps.clamp(0.001, 100.0);
         self.rt_command_ring.push(RtAudioCommand::SetCps(self.cps));
         self.hub
@@ -784,6 +2834,9 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
 
     fn set_bpm(&mut self, req: SetBpmRequest) -> Result<ClockSnapshotResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_finite(req.bpm, "bpm")?;
+        Self::ensure_optional_finite(req.beats_per_cycle, "beats_per_cycle")?;
+        Self::ensure_optional_finite(req.ramp_cycles, "ramp_cycles")?;
         if let Some(bpc) = req.beats_per_cycle {
             self.beats_per_cycle = bpc.clamp(0.25, 64.0);
         }
@@ -799,6 +2852,7 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         req: SetBeatsPerCycleRequest,
     ) -> Result<ClockSnapshotResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_finite(req.beats_per_cycle, "beats_per_cycle")?;
         let old_bpm = self.cps * 60.0 * self.beats_per_cycle;
         self.beats_per_cycle = req.beats_per_cycle.clamp(0.25, 64.0);
         if req.preserve_bpm {
@@ -814,6 +2868,9 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         req: NudgeClockRequest,
     ) -> Result<ClockSnapshotResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_optional_finite(req.phase_delta_cycles, "phase_delta_cycles")?;
+        Self::ensure_optional_finite(req.offset_ms, "offset_ms")?;
+        Self::ensure_finite(req.slew_duration_ms, "slew_duration_ms")?;
         if let Some(delta) = req.phase_delta_cycles {
             let next = (self.hub.active_cycle.to_f64() + delta).max(0.0);
             self.hub.active_cycle =
@@ -858,6 +2915,8 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         req: UpdateSliderRequest,
     ) -> Result<UpdateSliderResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_finite(req.value, "value")?;
+        Self::ensure_finite(req.slew_ms, "slew_ms")?;
         let sliders = Self::discover_sliders_in_code(&self.hub.buffer_code);
         let target = sliders
             .into_iter()
@@ -1033,6 +3092,15 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         req: ConfigureOrbitRequest,
     ) -> Result<ConfigureOrbitResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_optional_finite(req.gain_db, "gain_db")?;
+        Self::ensure_optional_finite(req.pan, "pan")?;
+        Self::ensure_optional_finite(req.reverb_room, "reverb_room")?;
+        Self::ensure_optional_finite(req.reverb_size, "reverb_size")?;
+        Self::ensure_optional_finite(req.delay_send, "delay_send")?;
+        Self::ensure_optional_finite(req.delay_time_sec, "delay_time_sec")?;
+        Self::ensure_optional_finite(req.delay_feedback, "delay_feedback")?;
+        Self::ensure_optional_finite(req.duck_attack_sec, "duck_attack_sec")?;
+        Self::ensure_optional_finite(req.duck_depth, "duck_depth")?;
         let idx = (req.orbit_index as usize).min(self.orbits.len() - 1);
         let orb = &mut self.orbits[idx];
         if let Some(g) = req.gain_db {
@@ -1164,39 +3232,40 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         &self,
         req: CaptureVisualizerFrameRequest,
     ) -> Result<CaptureVisualizerFrameResponse, McpProtocolError> {
-        let cmds = vec![
-            DrawCmd::Clear {
-                rgba: [0.05, 0.05, 0.08, 1.0],
-            },
-            DrawCmd::Rect {
-                x: 10.0,
-                y: 10.0,
-                w: 80.0,
-                h: 24.0,
-                corner_radius: 4.0,
-                fill_rgba: [0.2, 0.8, 0.9, 1.0],
-                stroke_rgba: None,
-                active_hap: true,
-            },
-        ];
+        let width = req.width_px.clamp(1, 4096);
+        let height = req.height_px.clamp(1, 4096);
+        let (viz_cmds, _haps) = self.build_viz_frame(
+            req.kind,
+            req.stream_id.as_deref(),
+            req.window_cycles,
+            width,
+            height,
+        );
+        let active_color = match req.kind {
+            VisualizerKind::Pianoroll | VisualizerKind::Punchcard => {
+                PianorollOptions::default().active
+            }
+            _ => VizViewport::default().theme_fg,
+        };
         Ok(CaptureVisualizerFrameResponse {
             kind: req.kind,
             playhead_cycle: self.hub.active_cycle,
             draw_commands: if req.format == VisualizerOutputFormat::DrawAstJson {
-                Some(cmds)
+                Some(Self::translate_viz_cmds(&viz_cmds, active_color))
             } else {
                 None
             },
             svg_markup: if req.format == VisualizerOutputFormat::Svg {
-                Some(format!(
-                    "<svg width=\"{}\" height=\"{}\"></svg>",
-                    req.width_px, req.height_px
+                Some(silverwave_viz::render_draw_cmds_to_svg(
+                    &viz_cmds, width, height,
                 ))
             } else {
                 None
             },
             png_base64: if req.format == VisualizerOutputFormat::PngBase64 {
-                Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".to_string())
+                Some(silverwave_viz::base64_encode(
+                    &silverwave_viz::render_draw_cmds_to_png(&viz_cmds, width, height),
+                ))
             } else {
                 None
             },
@@ -1266,6 +3335,12 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
         &self,
         req: EncodeShareUrlRequest,
     ) -> Result<EncodeShareUrlResponse, McpProtocolError> {
+        if req.base_url.trim().is_empty() {
+            return Err(McpProtocolError::new(
+                ERR_INVALID_PARAMS,
+                "base_url must not be empty",
+            ));
+        }
         let code = req.code.unwrap_or_else(|| self.hub.buffer_code.clone());
         let hex: String = code.bytes().map(|b| format!("{:02x}", b)).collect();
         let url = format!("{}#sw={}", req.base_url.trim_end_matches('#'), hex);
@@ -1281,9 +3356,13 @@ impl SilverWaveMcpToolSurface for SilverWaveMcpServer {
     ) -> Result<DecodeShareUrlResponse, McpProtocolError> {
         let hex = req.share_url.split("#sw=").nth(1).unwrap_or("");
         let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let ascii = hex.as_bytes();
         let mut idx = 0;
-        while idx + 2 <= hex.len() {
-            if let Ok(b) = u8::from_str_radix(&hex[idx..idx + 2], 16) {
+        while idx + 2 <= ascii.len() {
+            let pair = &hex[idx..idx + 2];
+            if pair.is_ascii()
+                && let Ok(b) = u8::from_str_radix(pair, 16)
+            {
                 bytes.push(b);
             }
             idx += 2;
@@ -1353,6 +3432,8 @@ impl SilverWaveMcpCategoryKingExtension for SilverWaveMcpServer {
         req: SetCrossfaderSceneRequest,
     ) -> Result<ClockSnapshotResponse, McpProtocolError> {
         self.check_mutating_permission()?;
+        Self::ensure_finite(req.xfader_position as f64, "xfader_position")?;
+        Self::ensure_finite(req.slew_ms, "slew_ms")?;
         self.xfader_position = req.xfader_position.clamp(0.0, 1.0);
         self.get_clock_snapshot(GetClockSnapshotRequest {})
     }
@@ -1389,5 +3470,401 @@ impl SilverWaveMcpCategoryKingExtension for SilverWaveMcpServer {
             peak_dbfs: -1.0,
             integrated_lufs: -14.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silverwave_core::{Context, Time, TimeSpan};
+    use silverwave_viz::{DrawCmd as VizDraw, LineCap};
+
+    const ACTIVE: VizColor = VizColor::new(255, 202, 40, 255);
+    const OTHER: VizColor = VizColor::new(10, 20, 30, 255);
+
+    #[test]
+    fn viz_first_command_kind_covers_every_variant() {
+        use silverwave_viz::{DrawCmd as VizDraw, LineCap};
+        let c = VizColor::new(1, 2, 3, 255);
+        let cases: Vec<(VizDraw, &str)> = vec![
+            (VizDraw::Clear { color: c }, "clear"),
+            (
+                VizDraw::FillRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    color: c,
+                },
+                "fill_rect",
+            ),
+            (
+                VizDraw::StrokeRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    thickness: 1.0,
+                    color: c,
+                },
+                "stroke_rect",
+            ),
+            (
+                VizDraw::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 1.0,
+                    y2: 1.0,
+                    thickness: 1.0,
+                    cap: LineCap::Round,
+                    color: c,
+                },
+                "line",
+            ),
+            (
+                VizDraw::Polyline {
+                    points: vec![(0.0, 0.0), (1.0, 1.0)],
+                    thickness: 1.0,
+                    cap: LineCap::Round,
+                    color: c,
+                    closed: false,
+                },
+                "polyline",
+            ),
+            (
+                VizDraw::Circle {
+                    cx: 0.0,
+                    cy: 0.0,
+                    radius: 1.0,
+                    fill: Some(c),
+                    stroke: None,
+                },
+                "circle",
+            ),
+            (
+                VizDraw::Arc {
+                    cx: 0.0,
+                    cy: 0.0,
+                    radius: 1.0,
+                    start_rad: 0.0,
+                    end_rad: 1.0,
+                    thickness: 1.0,
+                    cap: LineCap::Round,
+                    color: c,
+                },
+                "arc",
+            ),
+            (
+                VizDraw::Text {
+                    x: 0.0,
+                    y: 0.0,
+                    content: "x".to_string(),
+                    font_family: "monospace".to_string(),
+                    size_px: 12.0,
+                    color: c,
+                },
+                "text",
+            ),
+        ];
+        for (cmd, expected) in &cases {
+            assert_eq!(
+                SilverWaveMcpServer::viz_first_command_kind(std::slice::from_ref(cmd)),
+                *expected
+            );
+        }
+        assert_eq!(SilverWaveMcpServer::viz_first_command_kind(&[]), "none");
+    }
+
+    /// `translate_viz_cmds` is only reachable through
+    /// `capture_visualizer_frame` with the renderers' default options,
+    /// which never emit `Clear`/`StrokeRect`/both-fill-and-stroke
+    /// circles. Unit-test the translator's full vocabulary directly.
+    #[test]
+    fn translate_viz_cmds_cover_every_variant() {
+        let cmds = vec![
+            VizDraw::Clear { color: OTHER },
+            VizDraw::FillRect {
+                x: 1.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0,
+                color: ACTIVE,
+            },
+            VizDraw::FillRect {
+                x: 5.0,
+                y: 6.0,
+                w: 7.0,
+                h: 8.0,
+                color: OTHER,
+            },
+            VizDraw::StrokeRect {
+                x: 1.0,
+                y: 1.0,
+                w: 9.0,
+                h: 9.0,
+                thickness: 2.0,
+                color: ACTIVE,
+            },
+            VizDraw::Line {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 5.0,
+                y2: 5.0,
+                thickness: 1.5,
+                cap: LineCap::Round,
+                color: OTHER,
+            },
+            VizDraw::Polyline {
+                points: vec![(0.0, 0.0), (1.0, 1.0)],
+                thickness: 1.0,
+                cap: LineCap::Butt,
+                color: OTHER,
+                closed: true,
+            },
+            // Fill + stroke: fill wins, outer radius grows by t/2.
+            VizDraw::Circle {
+                cx: 10.0,
+                cy: 10.0,
+                radius: 4.0,
+                fill: Some(OTHER),
+                stroke: Some((2.0, ACTIVE)),
+            },
+            // Fill only.
+            VizDraw::Circle {
+                cx: 20.0,
+                cy: 20.0,
+                radius: 3.0,
+                fill: Some(OTHER),
+                stroke: None,
+            },
+            // Stroke only: ring between radius-t/2 and radius+t/2.
+            VizDraw::Circle {
+                cx: 30.0,
+                cy: 30.0,
+                radius: 5.0,
+                fill: None,
+                stroke: Some((2.0, OTHER)),
+            },
+            // Neither fill nor stroke: dropped entirely.
+            VizDraw::Circle {
+                cx: 40.0,
+                cy: 40.0,
+                radius: 6.0,
+                fill: None,
+                stroke: None,
+            },
+            // Partial arc stays a partial arc segment.
+            VizDraw::Arc {
+                cx: 50.0,
+                cy: 50.0,
+                radius: 8.0,
+                start_rad: 0.5,
+                end_rad: 1.5,
+                thickness: 2.0,
+                cap: LineCap::Square,
+                color: OTHER,
+            },
+            VizDraw::Text {
+                x: 3.0,
+                y: 4.0,
+                content: "c4".to_string(),
+                font_family: "monospace".to_string(),
+                size_px: 12.0,
+                color: OTHER,
+            },
+        ];
+        let out = SilverWaveMcpServer::translate_viz_cmds(&cmds, ACTIVE);
+        // 12 inputs, the neither-fill-nor-stroke circle is dropped.
+        assert_eq!(out.len(), 11, "{out:?}");
+        assert!(matches!(out[0], DrawCmd::Clear { .. }), "{out:?}");
+        assert!(
+            matches!(
+                &out[1],
+                DrawCmd::Rect {
+                    active_hap: true,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(matches!(&out[2], DrawCmd::Rect { .. }), "{out:?}");
+        if let DrawCmd::Rect { active_hap, .. } = &out[2] {
+            assert!(!*active_hap, "{out:?}");
+        }
+        assert!(
+            matches!(
+                &out[3],
+                DrawCmd::Rect {
+                    active_hap: true,
+                    stroke_rgba: Some(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(matches!(out[4], DrawCmd::Line { .. }), "{out:?}");
+        assert!(
+            matches!(&out[5], DrawCmd::Polyline { closed: true, .. }),
+            "{out:?}"
+        );
+        // Fill+stroke circle -> full-turn segment, r_outer = r + t/2.
+        assert!(matches!(&out[6], DrawCmd::ArcSegment { .. }), "{out:?}");
+        if let DrawCmd::ArcSegment {
+            r_inner,
+            r_outer,
+            start_rad,
+            end_rad,
+            ..
+        } = &out[6]
+        {
+            assert_eq!(*r_inner, 0.0);
+            assert_eq!(*r_outer, 5.0);
+            assert_eq!(*start_rad, 0.0);
+            assert!((*end_rad - std::f32::consts::TAU).abs() < 1.0e-6);
+        }
+        // Fill-only circle -> r_outer = radius.
+        assert!(
+            matches!(&out[7], DrawCmd::ArcSegment { r_outer, .. } if *r_outer == 3.0),
+            "{out:?}"
+        );
+        // Stroke-only circle -> ring (r - t/2, r + t/2).
+        assert!(
+            matches!(&out[8], DrawCmd::ArcSegment { r_inner, r_outer, .. } if *r_inner == 4.0 && *r_outer == 6.0),
+            "{out:?}"
+        );
+        // Partial arc keeps its angles.
+        assert!(
+            matches!(&out[9], DrawCmd::ArcSegment { start_rad, end_rad, .. } if *start_rad == 0.5 && *end_rad == 1.5),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[10], DrawCmd::Text { label, .. } if label == "c4"),
+            "{out:?}"
+        );
+    }
+
+    /// A forced `try_clone` failure takes the early-return arm of
+    /// `handle_http_connection_with_clone`: no response is written and
+    /// dropping the stream gives the client EOF, exactly as the
+    /// pre-refactor `Err(_) => return` arm behaved.
+    #[test]
+    fn handle_http_connection_clone_failure_returns_without_response() {
+        use std::io::Read as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe listener");
+        let addr = listener.local_addr().expect("probe addr");
+        let mut client = TcpStream::connect(addr).expect("connect client");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        let (server_stream, _peer) = listener.accept().expect("accept client");
+        let mut srv = SilverWaveMcpServer::default();
+        srv.handle_http_connection_with_clone(server_stream, "/mcp", None, &[], |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "forced clone failure",
+            ))
+        });
+        let mut buf = [0u8; 16];
+        let n = client.read(&mut buf).expect("read client EOF");
+        assert_eq!(n, 0, "clone failure writes no response: {buf:?}");
+    }
+
+    fn hap_with(controls: Vec<(&str, Value)>) -> Hap<ControlMap> {
+        let mut map = ControlMap::new();
+        for (k, v) in controls {
+            map.insert(k.to_string(), v);
+        }
+        let span = TimeSpan::cycle_of(Time::zero());
+        Hap::discrete(span, span, map, Context::empty())
+    }
+
+    /// `hap_to_viz` accepts `note`/`s`/`n` controls as Note, Float,
+    /// Int, or String values, applies the velocity/gain/amp finite
+    /// guard, and drops haps that carry none of the token keys. The
+    /// mini DSL only ever produces String `s` controls, so exercise
+    /// the other shapes with hand-built haps.
+    #[test]
+    fn hap_to_viz_covers_every_token_shape() {
+        // Note control -> formatted MIDI pitch label.
+        let viz = SilverWaveMcpServer::hap_to_viz(&hap_with(vec![(
+            "note",
+            Value::Note(NoteValue::Midi(60.0)),
+        )]))
+        .unwrap();
+        assert_eq!(viz.midi_pitch, 60.0);
+        assert_eq!(viz.label.as_deref(), Some("60"));
+
+        // Float token under `n`.
+        let viz =
+            SilverWaveMcpServer::hap_to_viz(&hap_with(vec![("n", Value::Float(62.0))])).unwrap();
+        assert_eq!(viz.midi_pitch, 62.0);
+        assert_eq!(viz.label.as_deref(), Some("62"));
+
+        // Int token under `s`.
+        let viz = SilverWaveMcpServer::hap_to_viz(&hap_with(vec![("s", Value::Int(63))])).unwrap();
+        assert_eq!(viz.midi_pitch, 63.0);
+
+        // No token key at all -> dropped.
+        assert!(
+            SilverWaveMcpServer::hap_to_viz(&hap_with(vec![("gain", Value::Float(0.5))])).is_none()
+        );
+
+        // Finite gain lands on velocity (clamped); non-finite gain
+        // leaves the default velocity (0.8) untouched.
+        let viz = SilverWaveMcpServer::hap_to_viz(&hap_with(vec![
+            ("s", Value::String("bd".to_string())),
+            ("gain", Value::Float(0.5)),
+        ]))
+        .unwrap();
+        assert!((viz.velocity - 0.5).abs() < 1.0e-6, "{viz:?}");
+        let viz = SilverWaveMcpServer::hap_to_viz(&hap_with(vec![
+            ("s", Value::String("bd".to_string())),
+            ("velocity", Value::Float(f64::NAN)),
+        ]))
+        .unwrap();
+        assert_eq!(viz.velocity, 0.8, "{viz:?}");
+    }
+
+    #[test]
+    fn token_to_midi_and_scalar_helpers_cover_fallbacks() {
+        // Numeric strings and floats-as-strings are pitches directly.
+        assert_eq!(SilverWaveMcpServer::token_to_midi("60"), 60.0);
+        assert_eq!(SilverWaveMcpServer::token_to_midi("60.5"), 60.5);
+        // Bare pitch name (no octave) misses `parse_note_spec` but
+        // resolves through `parse_pitch_name` to C4.
+        assert_eq!(SilverWaveMcpServer::token_to_midi("C"), 60.0);
+        // Note spec and chord roots.
+        assert_eq!(SilverWaveMcpServer::token_to_midi("c4"), 60.0);
+        assert_eq!(SilverWaveMcpServer::token_to_midi("Cmaj7"), 60.0);
+        // Sample atoms hash into the visible pitch band.
+        let hashed = SilverWaveMcpServer::token_to_midi("bd");
+        assert!((36.0..73.0).contains(&hashed), "{hashed}");
+        // `inf` parses but is non-finite, so it hashes like a sample.
+        assert!(SilverWaveMcpServer::token_to_midi("inf").is_finite());
+
+        // Non-finite numbers serialize as zero in JSON payloads.
+        assert_eq!(SilverWaveMcpServer::jnum(f64::NAN), "0.000000");
+        assert_eq!(SilverWaveMcpServer::jnum(f64::INFINITY), "0.000000");
+
+        // Line/col walker crosses newlines.
+        assert_eq!(SilverWaveMcpServer::line_col("a\nbc\nd", 0), (1, 1));
+        assert_eq!(SilverWaveMcpServer::line_col("a\nbc\nd", 3), (2, 2));
+        assert_eq!(SilverWaveMcpServer::line_col("a\nbc\nd", 5), (3, 1));
+    }
+
+    #[test]
+    fn compiled_haps_guards_and_audio_synths_skip_nonfinite() {
+        // Non-finite arc bounds and empty/inverted arcs yield no haps.
+        assert!(SilverWaveMcpServer::compiled_haps("bd", f64::NAN, 1.0).is_empty());
+        assert!(SilverWaveMcpServer::compiled_haps("bd", 0.0, f64::INFINITY).is_empty());
+        assert!(SilverWaveMcpServer::compiled_haps("bd", 1.0, 1.0).is_empty());
+        assert!(SilverWaveMcpServer::compiled_haps("bd", 2.0, 1.0).is_empty());
+
+        // Non-finite-pitch haps contribute silence / floor bins.
+        let nan_hap = VizHap::new(0.0, 1.0, f32::NAN);
+        let samples = SilverWaveMcpServer::scope_samples(std::slice::from_ref(&nan_hap), 0.0, 1.0);
+        assert!(samples.iter().all(|s| *s == 0.0));
+        let bins = SilverWaveMcpServer::spectrum_bins(std::slice::from_ref(&nan_hap));
+        assert!(bins.iter().all(|b| *b == -60.0));
     }
 }

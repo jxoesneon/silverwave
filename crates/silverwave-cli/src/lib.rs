@@ -5,12 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod args;
+pub mod bundler;
 pub mod cli;
 pub mod ga_parity;
 pub mod packaging;
 pub mod rc;
+pub mod sampler_net;
 pub mod supervisor;
 
+pub use args::*;
 pub use cli::*;
 pub use ga_parity::*;
 pub use packaging::*;

@@ -100,7 +100,14 @@ impl SilverWavePianoroll {
                 color: opts.background,
             });
         }
-        let span_cycles = (opts.cycles.max(1) as f64).max(0.25);
+        // `overscan` widens the visible span multiplicatively around the
+        // playhead fraction (1.0 = exactly `cycles`, the default).
+        let overscan = if opts.overscan.is_finite() && opts.overscan > 0.0 {
+            opts.overscan as f64
+        } else {
+            1.0
+        };
+        let span_cycles = (((opts.cycles.max(1) as f64) * overscan).max(0.25)).max(0.25);
         let win_start = now - (opts.playhead as f64) * span_cycles;
         let win_end = win_start + span_cycles;
 
@@ -119,7 +126,7 @@ impl SilverWavePianoroll {
             )
         };
         let pitch_span = (max_m - min_m).max(1.0);
-        let note_h = (viewport.height / pitch_span).clamp(2.0, viewport.height * 0.25);
+        let note_h = (viewport.height / pitch_span).clamp(2.0, (viewport.height * 0.25).max(2.0));
 
         for h in haps {
             if opts.hide_negative && h.end_cycle < 0.0 {
@@ -151,7 +158,17 @@ impl SilverWavePianoroll {
             let w_norm = (t1 - t0).max(0.005);
             x_norm = x_norm.clamp(0.0, 1.0 - w_norm);
 
-            let mut p_norm = ((h.midi_pitch - min_m) / pitch_span).clamp(0.02, 0.96);
+            // `fold` wraps out-of-range pitches into the visible band by
+            // whole octaves instead of clamping them onto the edge rows.
+            let mut pitch = h.midi_pitch;
+            if opts.fold && pitch.is_finite() {
+                if pitch >= max_m {
+                    pitch -= 12.0 * (((pitch - max_m) / 12.0).floor() + 1.0);
+                } else if pitch < min_m {
+                    pitch += 12.0 * (((min_m - pitch) / 12.0).ceil());
+                }
+            }
+            let mut p_norm = ((pitch - min_m) / pitch_span).clamp(0.02, 0.96);
             if !opts.flip_values {
                 p_norm = 1.0 - p_norm;
             }
@@ -173,7 +190,60 @@ impl SilverWavePianoroll {
                 )
             };
 
-            if opts.stroke || (active && opts.stroke_active) {
+            // `fill_active` overrides `fill` for active haps (and vice
+            // versa); a hap with neither fill nor stroke emits no rect.
+            let do_fill = if active { opts.fill_active } else { opts.fill };
+            let do_stroke = opts.stroke || (active && opts.stroke_active);
+            // `smear`: faded ghost copies of this hap trail behind it in
+            // time (toward older cycles), emitted before the main rect so
+            // the solid hap draws on top. Offsets are fractions of the
+            // visible span (time axis; mirrored under `flip_time`, and
+            // along y when `vertical`).
+            if opts.smear && (do_stroke || do_fill) {
+                for (frac, alpha_scale) in [(0.06f64, 0.35f32), (0.12f64, 0.18f32)] {
+                    let ghost_color = RgbaColor::new(
+                        color.r,
+                        color.g,
+                        color.b,
+                        ((color.a as f32) * alpha_scale).round() as u8,
+                    );
+                    let delta = (frac * span_cycles) as f32;
+                    let (gx, gy) = if opts.vertical {
+                        let d = if opts.flip_time {
+                            delta / span_cycles as f32 * viewport.height
+                        } else {
+                            -delta / span_cycles as f32 * viewport.height
+                        };
+                        (rx, ry + d)
+                    } else {
+                        let d = if opts.flip_time {
+                            delta / span_cycles as f32 * viewport.width
+                        } else {
+                            -delta / span_cycles as f32 * viewport.width
+                        };
+                        (rx + d, ry)
+                    };
+                    if do_stroke {
+                        cmds.push(DrawCmd::StrokeRect {
+                            x: gx,
+                            y: gy,
+                            w: rw,
+                            h: rh,
+                            thickness: 1.5,
+                            color: ghost_color,
+                        });
+                    } else {
+                        cmds.push(DrawCmd::FillRect {
+                            x: gx,
+                            y: gy,
+                            w: rw,
+                            h: rh,
+                            color: ghost_color,
+                        });
+                    }
+                }
+            }
+            if do_stroke {
                 cmds.push(DrawCmd::StrokeRect {
                     x: rx,
                     y: ry,
@@ -182,7 +252,7 @@ impl SilverWavePianoroll {
                     thickness: 1.5,
                     color,
                 });
-            } else {
+            } else if do_fill {
                 cmds.push(DrawCmd::FillRect {
                     x: rx,
                     y: ry,
@@ -250,6 +320,9 @@ pub struct SpiralOptions {
     pub cap: LineCap,
     pub inset: f32,
     pub playhead_color: RgbaColor,
+    /// Radial playhead hand length as a fraction of the outer spiral radius
+    /// (`0.0..=1.0`, clamped; non-finite falls back to `0.9`). Default `0.9`
+    /// preserves the historical hand length.
     pub playhead_length: f32,
     pub playhead_thickness: Option<f32>,
     pub padding: f32,
@@ -270,7 +343,7 @@ impl Default for SpiralOptions {
             cap: LineCap::Butt,
             inset: 3.0,
             playhead_color: RgbaColor::new(255, 255, 255, 255),
-            playhead_length: 0.02,
+            playhead_length: 0.9,
             playhead_thickness: None,
             padding: 0.0,
             steady: 0.0,
@@ -340,6 +413,27 @@ impl SpiralRenderer for SilverWaveSpiral {
             } else {
                 inactive_col
             };
+            // `fade`: dim arcs by how far (in cycles) their interval sits
+            // from `now` — alpha scales by `exp(-distance)`, so the active
+            // hap (distance 0) is unchanged and distant haps recede.
+            // Skipped in `steady` mode, whose contract is time-invariance.
+            let col = if opts.fade && opts.steady < 1.0 {
+                let dist = if now < h.start_cycle {
+                    h.start_cycle - now
+                } else if now >= h.end_cycle {
+                    now - h.end_cycle
+                } else {
+                    0.0
+                };
+                if dist > 0.0 && dist.is_finite() {
+                    let factor = (-(dist as f32)).exp();
+                    RgbaColor::new(col.r, col.g, col.b, ((col.a as f32) * factor).round() as u8)
+                } else {
+                    col
+                }
+            } else {
+                col
+            };
             cmds.push(DrawCmd::Arc {
                 cx,
                 cy,
@@ -354,7 +448,14 @@ impl SpiralRenderer for SilverWaveSpiral {
 
         // Playhead line rotates when `steady > 0.0`
         let ph_angle = ((now as f32) * opts.steady.clamp(0.0, 1.0) * opts.stretch) * TAU - PI * 0.5;
-        let ph_r = max_r * 0.9;
+        // `playhead_length` is the hand's radial length as a fraction of
+        // the outer radius (non-finite falls back to the legacy 0.9).
+        let ph_frac = if opts.playhead_length.is_finite() {
+            opts.playhead_length.clamp(0.0, 1.0)
+        } else {
+            0.9
+        };
+        let ph_r = max_r * ph_frac;
         cmds.push(DrawCmd::Line {
             x1: cx,
             y1: cy,
@@ -603,17 +704,32 @@ pub trait SpectrumRenderer {
         opts: &SpectrumOptions,
         viewport: &VizViewport,
     ) -> Vec<DrawCmd>;
+
+    /// Time-aware spectrum rendering: `opts.speed` scrolls the bin phase by
+    /// `speed × now` bins (circularly), so higher speed / later `now`
+    /// shifts the trace. The stateless [`Self::render_spectrum`] is this
+    /// method at `now = 0.0` (phase 0, unchanged legacy output).
+    fn render_spectrum_at(
+        bins_db: &[f32],
+        sample_rate: u32,
+        opts: &SpectrumOptions,
+        viewport: &VizViewport,
+        now: CycleTime,
+    ) -> Vec<DrawCmd> {
+        let _ = now;
+        Self::render_spectrum(bins_db, sample_rate, opts, viewport)
+    }
 }
 
 /// Deterministic `SpectrumRenderer` clamping out-of-range dBFS values to `[min, max]` without NaN/Inf (`VIZ-06`).
 pub struct SilverWaveSpectrum;
 
-impl SpectrumRenderer for SilverWaveSpectrum {
-    fn render_spectrum(
+impl SilverWaveSpectrum {
+    fn render_spectrum_phase(
         bins_db: &[f32],
-        _sample_rate: u32,
         opts: &SpectrumOptions,
         viewport: &VizViewport,
+        now: CycleTime,
     ) -> Vec<DrawCmd> {
         if bins_db.is_empty() {
             return Vec::new();
@@ -622,9 +738,23 @@ impl SpectrumRenderer for SilverWaveSpectrum {
         let max_db = (opts.max.max(opts.min + 1)) as f32;
         let span_db = (max_db - min_db).max(1.0);
         let n = bins_db.len();
+        // Scroll phase: `speed` bins per cycle, circular over the bin ring.
+        // Non-finite/negative `now` contributes no phase.
+        let phase_raw = (opts.speed as f64)
+            * if now.is_finite() && now > 0.0 {
+                now
+            } else {
+                0.0
+            };
+        let phase = if phase_raw.is_finite() {
+            (phase_raw.floor() as i64).rem_euclid(n as i64) as usize
+        } else {
+            0
+        };
         let mut pts = Vec::with_capacity(n);
 
-        for (i, &raw_db) in bins_db.iter().enumerate() {
+        for i in 0..n {
+            let raw_db = bins_db[(i + phase) % n];
             let clamped_db = if raw_db.is_finite() {
                 raw_db.clamp(min_db, max_db)
             } else if raw_db.is_sign_positive() {
@@ -649,5 +779,39 @@ impl SpectrumRenderer for SilverWaveSpectrum {
             color: viewport.theme_fg,
             closed: false,
         }]
+    }
+
+    /// Time-aware rendering (see [`SpectrumRenderer::render_spectrum_at`]):
+    /// `opts.speed` scrolls the bin phase by `speed × now` bins.
+    pub fn render_spectrum_at(
+        bins_db: &[f32],
+        _sample_rate: u32,
+        opts: &SpectrumOptions,
+        viewport: &VizViewport,
+        now: CycleTime,
+    ) -> Vec<DrawCmd> {
+        Self::render_spectrum_phase(bins_db, opts, viewport, now)
+    }
+}
+
+impl SpectrumRenderer for SilverWaveSpectrum {
+    fn render_spectrum(
+        bins_db: &[f32],
+        _sample_rate: u32,
+        opts: &SpectrumOptions,
+        viewport: &VizViewport,
+    ) -> Vec<DrawCmd> {
+        // Stateless legacy path: phase 0 (now = 0.0).
+        Self::render_spectrum_phase(bins_db, opts, viewport, 0.0)
+    }
+
+    fn render_spectrum_at(
+        bins_db: &[f32],
+        _sample_rate: u32,
+        opts: &SpectrumOptions,
+        viewport: &VizViewport,
+        now: CycleTime,
+    ) -> Vec<DrawCmd> {
+        Self::render_spectrum_phase(bins_db, opts, viewport, now)
     }
 }

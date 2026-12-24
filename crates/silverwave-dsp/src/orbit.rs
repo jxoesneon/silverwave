@@ -55,6 +55,12 @@ impl AudioBlockBuffer {
 pub struct DuckSidechainState {
     pub current_gain: f32,
     pub step_per_sample: f32,
+    /// Delayed-duck countdown (`duckonset`); `0` = no duck pending.
+    pub pending_frames: u32,
+    pending_depth: f32,
+    /// Recovery step precomputed at onset trigger (the sample rate is not
+    /// available in `next_gain`, so the step is captured here).
+    pending_step: f32,
 }
 
 impl Default for DuckSidechainState {
@@ -62,6 +68,9 @@ impl Default for DuckSidechainState {
         Self {
             current_gain: 1.0,
             step_per_sample: 0.0,
+            pending_frames: 0,
+            pending_depth: 0.0,
+            pending_step: 0.0,
         }
     }
 }
@@ -71,6 +80,7 @@ impl DuckSidechainState {
     /// Takes `min(current_gain, 1.0 - depth)` so deeper ducks are never overridden by shallower ones (`Section 3.2`).
     #[inline]
     pub fn trigger_duck(&mut self, depth: f32, attack_s: f32, sample_rate: f32) {
+        self.pending_frames = 0;
         let target_min = (1.0 - depth.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         if target_min <= self.current_gain {
             self.current_gain = target_min;
@@ -79,9 +89,46 @@ impl DuckSidechainState {
         self.step_per_sample = (1.0 - self.current_gain) / recovery_frames;
     }
 
+    /// Triggers a ducking impulse delayed by `onset_s` seconds (`duckonset`:
+    /// avoids the click / gives rhythmic offset). A zero (or sub-sample)
+    /// onset is exactly [`Self::trigger_duck`]. The recovery step is
+    /// precomputed from `depth`/`attack_s` at trigger time (as if firing
+    /// from unity gain), then applied when the countdown matures.
+    #[inline]
+    pub fn trigger_duck_onset(
+        &mut self,
+        depth: f32,
+        attack_s: f32,
+        onset_s: f32,
+        sample_rate: f32,
+    ) {
+        let sr = sample_rate.max(1.0);
+        let frames = (onset_s.clamp(0.0, 10.0) * sr).round() as u32;
+        if frames == 0 {
+            self.trigger_duck(depth, attack_s, sample_rate);
+        } else {
+            let recovery_frames = (attack_s.max(0.001) * sr).max(1.0);
+            self.pending_depth = depth;
+            self.pending_step = depth.clamp(0.0, 1.0) / recovery_frames;
+            self.pending_frames = frames;
+        }
+    }
+
     /// Advances the ducking envelope by one sample and returns the gain multiplier `g(t) in [0.0, 1.0]`.
     #[inline]
     pub fn next_gain(&mut self) -> f32 {
+        if self.pending_frames > 0 {
+            self.pending_frames -= 1;
+            if self.pending_frames == 0 {
+                let target_min = (1.0 - self.pending_depth.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if target_min <= self.current_gain {
+                    self.current_gain = target_min;
+                }
+                self.step_per_sample = self.pending_step;
+                return self.current_gain;
+            }
+            return self.current_gain;
+        }
         let g = self.current_gain;
         if self.current_gain < 1.0 {
             self.current_gain = (self.current_gain + self.step_per_sample).min(1.0);
@@ -372,6 +419,10 @@ pub struct OrbitBus {
     pub cps: f32,
     pub room_send: f32,
     pub room_size: f32,
+    /// Reverb FDN low-pass damping (`0.05..=0.95` in the process stage);
+    /// defaults to the historical hard-coded `0.35` and is driven per block
+    /// by the `ReverbDamping` modulation lane / crossfader scene.
+    pub reverb_damping: f32,
     pub dry_level: f32,
     pub leslie_wet: f32,
     pub leslie_rate: f32,
@@ -403,6 +454,7 @@ impl OrbitBus {
             cps: 0.5,
             room_send: 0.0,
             room_size: 0.5,
+            reverb_damping: 0.35,
             dry_level: 1.0,
             leslie_wet: 0.0,
             leslie_rate: 6.7,
@@ -458,9 +510,13 @@ impl OrbitBus {
                 self.cps,
                 sample_rate,
             );
-            let (rl, rr) =
-                self.reverb
-                    .process_sample(gated_l, gated_r, self.room_send, self.room_size, 0.35);
+            let (rl, rr) = self.reverb.process_sample(
+                gated_l,
+                gated_r,
+                self.room_send,
+                self.room_size,
+                self.reverb_damping,
+            );
             let (ll, lr) = self.leslie.process_sample(
                 gated_l,
                 gated_r,

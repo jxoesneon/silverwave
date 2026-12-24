@@ -8,21 +8,25 @@ pub mod backends;
 pub mod clock;
 pub mod crdt;
 pub mod csound;
+pub mod input;
 pub mod midi;
 pub mod osc;
 pub mod streams;
 pub mod transitions;
 pub mod types;
+pub mod websocket;
 
 pub use backends::*;
 pub use clock::*;
 pub use crdt::*;
 pub use csound::*;
+pub use input::*;
 pub use midi::*;
 pub use osc::*;
 pub use streams::*;
 pub use transitions::*;
 pub use types::*;
+pub use websocket::*;
 
 /// Returns the crate version of `silverwave-io`.
 pub const fn version() -> &'static str {

@@ -9,3 +9,5 @@ description = "1:1 Human-Agent Surface Parity Model Context Protocol (MCP) Serve
 
 [dependencies]
 silverwave-core = { path = "../silverwave-core" }
+silverwave-mini = { path = "../silverwave-mini" }
+silverwave-viz = { path = "../silverwave-viz" }

@@ -255,6 +255,67 @@ pub trait PatternMonad<T: Clone + 'static> {
     fn squeeze_join(nested: &Pattern<Pattern<T>>) -> Pattern<T>;
 }
 
+impl<T: Clone + 'static> Pattern<T> {
+    /// `bind_whole(choose_whole, f)`: for each outer `Hap`, query `f(value)` over the
+    /// outer hap's `part` span and emit inner haps whose `whole` is chosen by
+    /// `choose_whole(outer.whole, inner.whole)`. This is the primitive the
+    /// join variants are built from (Strudel `bindWhole`).
+    pub fn bind_whole<U, F, W>(&self, choose_whole: W, f: F) -> Pattern<U>
+    where
+        U: Clone + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+        W: Fn(Option<TimeSpan>, Option<TimeSpan>) -> Option<TimeSpan> + Send + Sync + 'static,
+    {
+        let pat = self.clone();
+        Pattern::new(move |state: &State| {
+            let mut out = Vec::new();
+            for a in pat.query(state) {
+                let sub_state = state.with_span(a.part);
+                for b in f(&a.value).query(&sub_state) {
+                    out.push(Hap {
+                        whole: choose_whole(a.whole, b.whole),
+                        part: b.part,
+                        value: b.value,
+                        context: a.context.combine(&b.context),
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    /// `inner_bind(f)`: `bind` flattening with inner structure — result
+    /// `whole` comes from the inner pattern (Strudel `innerBind`).
+    pub fn inner_bind<U, F>(&self, f: F) -> Pattern<U>
+    where
+        U: Clone + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+    {
+        self.bind_whole(|_, b| b, f)
+    }
+
+    /// `outer_bind(f)`: `bind` flattening with outer structure — result
+    /// `whole` comes from the outer pattern (Strudel `outerBind`).
+    pub fn outer_bind<U, F>(&self, f: F) -> Pattern<U>
+    where
+        U: Clone + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+    {
+        self.bind_whole(|a, _| a, f)
+    }
+
+    /// `squeeze_bind(f)`: maps `f` over values and flattens via
+    /// `squeeze_join` (Strudel `squeezeBind`).
+    pub fn squeeze_bind<U, F>(&self, f: F) -> Pattern<U>
+    where
+        U: Clone + 'static,
+        F: Fn(&T) -> Pattern<U> + Send + Sync + 'static,
+    {
+        let mapped = self.fmap(f);
+        <Pattern<U> as PatternMonad<U>>::squeeze_join(&mapped)
+    }
+}
+
 impl<T: Clone + 'static> PatternMonad<T> for Pattern<T> {
     fn bind<U, F>(&self, f: F) -> Pattern<U>
     where
@@ -379,6 +440,50 @@ impl<T: Clone + 'static> PatternMonad<T> for Pattern<T> {
             out
         })
     }
+}
+
+/// `app_whole(whole_func, func_pat, val_pat)`: applicative pattern application
+/// aligning a pattern-of-functions with a pattern-of-values by `part`
+/// intersection, with the result `whole` chosen by
+/// `whole_func(func.whole, val.whole)`.
+pub fn app_whole<A: 'static, B: 'static, W>(
+    whole_func: W,
+    func_pat: &Pattern<BoxedFn<A, B>>,
+    val_pat: &Pattern<A>,
+) -> Pattern<B>
+where
+    W: Fn(Option<TimeSpan>, Option<TimeSpan>) -> Option<TimeSpan> + Send + Sync + 'static,
+{
+    let funcs = func_pat.clone();
+    let vals = val_pat.clone();
+    Pattern::new(move |state: &State| {
+        let mut out = Vec::new();
+        for fh in funcs.query(state) {
+            for vh in vals.query(state) {
+                if let Some(part) = fh.part.intersection(vh.part) {
+                    out.push(Hap {
+                        whole: whole_func(fh.whole, vh.whole),
+                        part,
+                        value: (fh.value)(&vh.value),
+                        context: vh.context.combine(&fh.context),
+                    });
+                }
+            }
+        }
+        out
+    })
+}
+
+/// `reset_join(nested)`: flattens a pattern-of-patterns, resetting each inner
+/// pattern to `t = 0` at its outer hap's onset (Strudel `resetJoin`).
+pub fn reset_join<T: Clone + 'static>(nested: &Pattern<Pattern<T>>) -> Pattern<T> {
+    <Pattern<T> as PatternTrigJoin<T>>::trig_zero_join(nested)
+}
+
+/// `restart_join(nested)`: flattens a pattern-of-patterns, shifting each inner
+/// pattern by its outer hap onset's cycle position (Strudel `restartJoin`).
+pub fn restart_join<T: Clone + 'static>(nested: &Pattern<Pattern<T>>) -> Pattern<T> {
+    <Pattern<T> as PatternTrigJoin<T>>::trig_join(nested)
 }
 
 /// Triggered Reset & Restart Joins (`_trigJoin` / `_TrigzeroJoin`).

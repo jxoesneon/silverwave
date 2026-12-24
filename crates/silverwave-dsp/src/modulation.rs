@@ -1,8 +1,60 @@
 //! 64-Sample Sub-Block Continuous `k-rate` & `a-rate` Modulation Buses (`PP-01`, `PP-02`)
 //! and Octatrack Scene A/B Crossfader Macros (`CK-03`).
 
-use crate::events::SUB_BLOCK_FRAMES;
+use crate::events::{LfoShape, SUB_BLOCK_FRAMES};
 use silverwave_core::{Pattern, Rational64, State, TimeSpan};
+
+/// Evaluates an LFO waveshape at `phase` (any real, wrapped via fract where the
+/// shape requires it), returning a unipolar value in `[0.0, 1.0]`. This is the
+/// same shape mapping `TremoloModulator` has always used, lifted out so the
+/// k-rate modulation buses can evaluate sub-block ramp endpoints with it.
+#[inline]
+pub fn lfo_shape_value(shape: LfoShape, phase: f32) -> f32 {
+    match shape {
+        LfoShape::Sine => 0.5 * (1.0 + (phase.fract() * core::f32::consts::TAU).sin()),
+        LfoShape::Tri => 1.0 - 2.0 * (phase.fract() - 0.5).abs(),
+        LfoShape::Saw => phase.fract(),
+        LfoShape::Square => {
+            if phase.fract() < 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Skewed variant of [`lfo_shape_value`] (superdough `waveshapes` in
+/// `worklets.mjs`): `skew` in `(0.0, 1.0)` moves the Tri peak to
+/// `phase == skew` and sets the Square duty cycle to `skew`; Sine/Saw ignore
+/// it. `skew == 0.5` is exactly [`lfo_shape_value`], so the neutral default
+/// preserves every pre-existing lane bit-for-bit.
+#[inline]
+pub fn lfo_shape_value_skewed(shape: LfoShape, phase: f32, skew: f32) -> f32 {
+    let p = phase.fract();
+    let s = if skew.is_finite() {
+        skew.clamp(0.01, 0.99)
+    } else {
+        0.5
+    };
+    match shape {
+        LfoShape::Tri => {
+            if p < s {
+                p / s
+            } else {
+                (1.0 - p) / (1.0 - s)
+            }
+        }
+        LfoShape::Square => {
+            if p < s {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => lfo_shape_value(shape, phase),
+    }
+}
 
 /// Rate at which a continuous control signal is sampled and ramped on active voices (`PP-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +76,9 @@ pub enum ControlBusId {
     },
     NamedSharedBus {
         bus_index: u16,
+        /// Parameter this shared lane drives on its target orbit bus. (Carried
+        /// on the bus id itself so evaluator frames stay self-describing.)
+        param: ModulatableParam,
     },
 }
 
@@ -144,7 +199,10 @@ pub struct ControlSubBlockFrame {
 impl Default for ControlSubBlockFrame {
     fn default() -> Self {
         Self {
-            bus_id: ControlBusId::NamedSharedBus { bus_index: 0 },
+            bus_id: ControlBusId::NamedSharedBus {
+                bus_index: 0,
+                param: ModulatableParam::Gain,
+            },
             start_sample_frame: 0,
             sub_block_len: SUB_BLOCK_FRAMES as u16,
             start_value: 0.0,
@@ -202,6 +260,28 @@ impl ModulationBusTable {
             start_values: [0.0; ModulatableParam::COUNT],
             end_values: [0.0; ModulatableParam::COUNT],
         }
+    }
+
+    /// Resets the table to constant (non-ramping) neutral values for `Gain`,
+    /// `Pan`, `LpfCutoffHz`, and `HpfCutoffHz`, clearing every dirty bit. The
+    /// audio engine seeds each voice/orbit bus this way at voice activation so
+    /// an unmodulated voice renders exactly as it would without a bus table.
+    /// All other parameters keep their `0.0` neutral from `new()` until an
+    /// evaluator frame for that parameter is applied; the render path only
+    /// consults a parameter's table entry while a lane, local LFO, or
+    /// crossfader scene for it is active, so the neutral is never audible.
+    pub fn reset_neutral(&mut self, gain: f32, pan: f32, lpf_hz: f32, hpf_hz: f32) {
+        for (param, value) in [
+            (ModulatableParam::Gain, gain),
+            (ModulatableParam::Pan, pan),
+            (ModulatableParam::LpfCutoffHz, lpf_hz),
+            (ModulatableParam::HpfCutoffHz, hpf_hz),
+        ] {
+            let idx = param.index();
+            self.start_values[idx] = value;
+            self.end_values[idx] = value;
+        }
+        self.dirty_mask = 0;
     }
 
     /// Updates a parameter ramp `[start_val, end_val]`, setting its dirty bit ONLY if the value changed.
@@ -278,6 +358,19 @@ impl PatternModulationEvaluator {
             rate,
             signal,
         });
+    }
+
+    /// Returns the number of registered modulation lanes.
+    #[inline]
+    pub fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    /// Returns `true` when no modulation lanes are registered (the audio
+    /// engine then skips sub-block evaluation entirely).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
     }
 }
 
@@ -371,6 +464,15 @@ impl CrossfaderSceneBank {
     pub fn set_scene_param(&mut self, scene_id: u8, param: ModulatableParam, value: f32) {
         let s = (scene_id as usize).min(15);
         self.scenes[s][param.index()] = Some(value);
+    }
+
+    /// Returns `true` when `param` is locked in scene A, scene B, or both.
+    /// The audio engine uses this to decide whether the crossfader should
+    /// override that parameter at all (an unlocked parameter stays neutral).
+    pub fn has_scene_param(&self, param: ModulatableParam) -> bool {
+        let idx = param.index();
+        self.scenes[(self.scene_a_id as usize).min(15)][idx].is_some()
+            || self.scenes[(self.scene_b_id as usize).min(15)][idx].is_some()
     }
 
     /// Interpolates `param` between `scene_a_id` and `scene_b_id` at `xfader_position` (`0.0..=1.0`).
