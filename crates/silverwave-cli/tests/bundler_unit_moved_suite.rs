@@ -12,7 +12,7 @@ use silverwave_cli::bundler::{
     json_string_list, normalize_host_os, sign_binaries, tail_str, validate_bundle, workspace_root,
 };
 use silverwave_cli::packaging::MultiArchPluginBundleLayout;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn temp_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -345,7 +345,7 @@ fn cargo_build_failure_message_cases() {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[test]
 fn sign_tool_failure_message_cases() {
-    let bin = Path::new("some/plugin.bin");
+    let bin = std::path::Path::new("some/plugin.bin");
     let msg = sign_tool_failure_message("signtool", bin, "exit code: 1", b"bad cert\n", b"out");
     assert!(msg.contains("signtool failed for"), "{msg}");
     assert!(msg.contains("bad cert"), "{msg}");

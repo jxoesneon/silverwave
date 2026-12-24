@@ -624,6 +624,29 @@ pub fn execute_plugin_bundler(args: &PluginBundlerArgs) -> CliExecutionReport {
 
     // 2. Build (unless skipped) and copy the plugin binary into each bundle.
     let skip_build = std::env::var(SKIP_CARGO_BUILD_ENV).is_ok_and(|value| value.trim() == "1");
+    // A full requested triple whose stdlib is not installed cannot be
+    // built by this toolchain at all. Fail fast with a DataError naming
+    // the missing target instead of letting cargo emit an E0463 wall
+    // (preserves the bogus-triple error contract); genuinely installed
+    // cross targets still pass through to cargo.
+    if !skip_build {
+        let requested = args.target_triple.trim();
+        if is_full_triple(requested)
+            && requested != host_target_triple()
+            && !installed_target_available(requested)
+        {
+            return error_report(
+                SilverWaveExitCode::DataError,
+                format!(
+                    "cargo build failed: target `{requested}` is not installed for this \
+                     toolchain (rustup target list --installed has no such entry); \
+                     install it with `rustup target add {requested}` or use the host \
+                     target `{}`",
+                    host_target_triple()
+                ),
+            );
+        }
+    }
     let workspace = workspace_root();
     let binary_dests: Vec<PathBuf> = selected
         .iter()
