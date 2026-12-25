@@ -522,6 +522,23 @@ fn skewed_lfo_shape_semantics() {
     assert_eq!(lfo_shape_value_skewed(LfoShape::Tri, 0.25, 0.25), 1.0);
     assert_eq!(lfo_shape_value_skewed(LfoShape::Square, 0.8, 0.25), 0.0);
     assert_eq!(lfo_shape_value_skewed(LfoShape::Square, 0.1, 0.25), 1.0);
+    // Non-finite skew falls back to the neutral 0.5 skew for every shape.
+    for skew in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for shape in [
+            LfoShape::Tri,
+            LfoShape::Square,
+            LfoShape::Sine,
+            LfoShape::Saw,
+        ] {
+            for p in [0.0, 0.25, 0.5, 0.75, 0.9] {
+                assert_eq!(
+                    lfo_shape_value_skewed(shape, p, skew),
+                    lfo_shape_value_skewed(shape, p, 0.5),
+                    "{shape:?}@{p} skew={skew}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -538,6 +555,34 @@ fn duck_onset_delays_the_duck() {
     let mut d2 = DuckSidechainState::default();
     d2.trigger_duck_onset(0.8, 0.1, 0.0, SR);
     assert!((d2.next_gain() - 0.2).abs() < 1e-6);
+
+    // A shallow delayed duck maturing while a deeper duck is still
+    // recovering must not raise the gain to its (higher) target: the
+    // maturity step only ever lowers the gain, then recovery resumes
+    // at the shallow duck's precomputed step.
+    let mut d3 = DuckSidechainState::default();
+    d3.trigger_duck_onset(0.8, 0.1, 0.0, SR);
+    for _ in 0..480 {
+        d3.next_gain();
+    }
+    // Gain recovered 480 steps of (1 - 0.2) / 4800 from the 0.2 floor.
+    d3.trigger_duck_onset(0.1, 0.1, 0.01, SR); // matures after 480 frames
+    for _ in 0..479 {
+        d3.next_gain();
+    }
+    let matured = d3.next_gain();
+    assert!(
+        (matured - 0.28).abs() < 1e-4,
+        "shallow duck must not jump gain to 0.9, got {matured}"
+    );
+    // Recovery continues at the pending step (0.1 / 4800 per sample).
+    let held = d3.next_gain();
+    let stepped = d3.next_gain();
+    assert!((held - matured).abs() < 1e-7, "{held} vs {matured}");
+    assert!(
+        (stepped - held - 0.1 / 4800.0).abs() < 1e-6,
+        "stepped={stepped} held={held}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +654,12 @@ fn octer_and_transient_change_rendered_output() {
     assert!(oc.process(-0.9, 1.0).abs() > 0.5);
     let mut tr = TransientShaper::default();
     assert_eq!(tr.process(0.5, 0.0, 0.0, SR), 0.5);
+    // Non-finite samples sanitize to silence rather than leaking NaN/Inf
+    // into the output (fresh shaper per sample: envelopes are poisoned).
+    for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut tr = TransientShaper::default();
+        assert_eq!(tr.process(x, 1.0, -1.0, SR), 0.0, "x={x}");
+    }
 
     let mut saw = base_event();
     saw.waveform = Waveform::Sawtooth;

@@ -702,6 +702,17 @@ fn pianoroll_fold_wraps_low_pitches_up_by_octaves() {
         },
     );
     assert!(y_deep < y_folded, "{y_deep} {y_folded}");
+    // A pitch already inside [min_midi, max_midi) is untouched by fold:
+    // it lands on exactly the row the unfolded render produces.
+    let y_in_folded = y_of(
+        60.0,
+        &PianorollOptions {
+            fold: true,
+            ..PianorollOptions::default()
+        },
+    );
+    let y_in_plain = y_of(60.0, &PianorollOptions::default());
+    assert_eq!(y_in_folded, y_in_plain);
 }
 
 #[test]

@@ -292,6 +292,19 @@ pub fn read_line_capped(reader: &mut dyn BufRead, what: &str) -> Result<String, 
     Ok(line)
 }
 
+/// Sends one HTTP/1.1 request, mapping write failures to the network
+/// error surface used by [`fetch_to_path`]. Split out so the failure arm
+/// is testable without depending on OS socket-buffer timing.
+#[doc(hidden)]
+pub fn send_http_request<W: Write + ?Sized>(
+    writer: &mut W,
+    request: &str,
+) -> Result<(), FetchError> {
+    writer
+        .write_all(request.as_bytes())
+        .map_err(|e| FetchError::Network(format!("failed to send HTTP request: {e}")))
+}
+
 fn fetch_http_once(url: &ParsedHttpUrl, dest: &Path) -> Result<HttpOutcome, FetchError> {
     let mut stream = TcpStream::connect((url.connect_host.as_str(), url.port)).map_err(|e| {
         FetchError::Network(format!(
@@ -307,9 +320,7 @@ fn fetch_http_once(url: &ParsedHttpUrl, dest: &Path) -> Result<HttpOutcome, Fetc
         url.authority,
         env!("CARGO_PKG_VERSION")
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| FetchError::Network(format!("failed to send HTTP request: {e}")))?;
+    send_http_request(&mut stream, &request)?;
     let mut reader = BufReader::new(stream);
 
     let status_line = read_line_capped(&mut reader, "HTTP status line")?;

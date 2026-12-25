@@ -3867,4 +3867,18 @@ mod tests {
         let bins = SilverWaveMcpServer::spectrum_bins(std::slice::from_ref(&nan_hap));
         assert!(bins.iter().all(|b| *b == -60.0));
     }
+
+    #[test]
+    fn jsonrpc_err_includes_escaped_data_when_present() {
+        // `with_data` diagnostic payloads serialize into the error object;
+        // quotes/newlines inside the data are JSON-escaped like messages.
+        let err = McpProtocolError::new(-32004, "boom").with_data("line \"1\"\ndetail");
+        assert_eq!(
+            SilverWaveMcpServer::jsonrpc_err("7", &err),
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32004,\"message\":\"boom\",\"data\":\"line \\\"1\\\"\\ndetail\"}}"
+        );
+        // Without data the field is omitted entirely.
+        let plain = McpProtocolError::new(-32004, "boom");
+        assert!(!SilverWaveMcpServer::jsonrpc_err("7", &plain).contains("\"data\""));
+    }
 }

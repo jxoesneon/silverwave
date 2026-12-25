@@ -548,3 +548,29 @@ fn broadcast_clock_reaches_two_clients_and_dead_peer_is_pruned() {
     wait_client_count(&bridge, 0);
     bridge.shutdown();
 }
+
+#[test]
+fn reset_with_unread_pong_drops_only_that_client() {
+    let (addr, mut bridge) = start();
+    // Closing a socket with unread received data makes the kernel abort
+    // the connection (RST on Linux loopback) instead of a clean FIN, so
+    // the server's frame read fails with an error rather than EOF. The
+    // assertions hold either way; the offender is dropped and the
+    // bridge keeps serving everyone else.
+    for _ in 0..4 {
+        let mut c = Client::connect(addr);
+        wait_client_count(&bridge, 1);
+        c.send(true, OP_PING, b"bye", true);
+        // Let the pong land in this socket's receive buffer, unread.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(c);
+        wait_client_count(&bridge, 0);
+    }
+    let mut healthy = Client::connect(addr);
+    wait_client_count(&bridge, 1);
+    healthy.send_text(r#"{"op":"clock"}"#);
+    assert_eq!(healthy.recv_text(), r#"{"op":"ack","stream":"clock"}"#);
+    healthy.close_with(b"");
+    wait_client_count(&bridge, 0);
+    bridge.shutdown();
+}

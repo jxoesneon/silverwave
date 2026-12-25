@@ -10,6 +10,9 @@
 //!   (500-524), `jux`/`juxBy` (525-538)
 //! - `euclid` invalid (546), `euclidRot` all arms (548-556),
 //!   `euclidInv` valid+invalid (557-560)
+//! - `early`/`late`/`iter`/`iterBack`/`segment` (460-464), `linger`/
+//!   `swing`/`ply` (473-474, 480), `degrade`/`degradeBy`/`undegrade`
+//!   chain arms (601-603), `step`/`expand`/`pace` (622-624)
 //! - `scale` empty (573) and no-`n` falls through to the `note` lookup
 //!   (583, 597-598) via String/Midi notes
 //! - `hpf` valid alias (622), `bpf`/`bandf` valid+invalid (625-628),
@@ -115,6 +118,41 @@ fn assert_has_gain(session: &MiniStreamSession, want: f64, ctx: &str) {
     );
 }
 
+/// `s` values in `[begin, end)` with clamped boundary artefacts dropped
+/// (shifted patterns emit a hap starting exactly at a boundary, clamped
+/// by query clipping to a 1e-6-wide span; it carries no sounding
+/// interval, unlike every real event asserted through this helper).
+fn s_sorted_nonzero(session: &MiniStreamSession, begin: Time, end: Time) -> Vec<String> {
+    let mut haps = session.combined_pattern().query_arc(begin, end);
+    haps.sort_by_key(|h| h.part.begin);
+    haps.iter()
+        .filter(|h| h.part.duration().to_f64() > 1e-5)
+        .filter_map(|h| match h.value.get("s") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn begins_nonzero(session: &MiniStreamSession, begin: Time, end: Time) -> Vec<f64> {
+    let mut haps = session.combined_pattern().query_arc(begin, end);
+    haps.sort_by_key(|h| h.part.begin);
+    haps.iter()
+        .filter(|h| h.part.duration().to_f64() > 1e-5)
+        .map(|h| h.part.begin.to_f64())
+        .collect()
+}
+
+fn cycle_s(session: &MiniStreamSession, cycle: i64) -> Vec<String> {
+    let begin = Time::from_integer(cycle);
+    s_sorted_nonzero(session, begin, begin + Time::one())
+}
+
+fn cycle_begins(session: &MiniStreamSession, cycle: i64) -> Vec<f64> {
+    let begin = Time::from_integer(cycle);
+    begins_nonzero(session, begin, begin + Time::one())
+}
+
 #[test]
 fn cov_compress_and_zoom_valid_and_invalid() {
     // transpiler.rs 404-411: compress/zoom both-arms require two Time args.
@@ -163,6 +201,278 @@ fn cov_compress_and_zoom_valid_and_invalid() {
         assert_updated_empty_diag(&res, script);
         assert_eq!(c0_s(&session), vec!["bd", "sd"], "{script}");
     }
+}
+
+#[test]
+fn cov_early_late_iter_segment_and_iterback() {
+    // transpiler.rs 460-464: early/late shift by a quarter cycle; the
+    // wrapping event lands at the end of the same cycle.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").early(0.25)");
+    assert_updated_empty_diag(&res, "early valid");
+    assert_eq!(cycle_s(&session, 0), vec!["sd", "hh", "cp", "bd"]);
+    assert_begins(
+        &cycle_begins(&session, 0),
+        &[0.0, 0.25, 0.5, 0.75],
+        "early(0.25)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").early(xx)");
+    assert_updated_empty_diag(&res, "early invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").late(0.25)");
+    assert_updated_empty_diag(&res, "late valid");
+    assert_eq!(cycle_s(&session, 0), vec!["cp", "bd", "sd", "hh"]);
+    assert_begins(
+        &cycle_begins(&session, 0),
+        &[0.0, 0.25, 0.5, 0.75],
+        "late(0.25)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").late(xx)");
+    assert_updated_empty_diag(&res, "late invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+
+    // iter(n) rotates the start by 1/n of a cycle per cycle: with n=2
+    // odd cycle is the half-cycle rotation (reversed order at this grid).
+    let (session, res) = eval("d1: s(\"bd sd\").iter(2)");
+    assert_updated_empty_diag(&res, "iter valid");
+    assert_eq!(cycle_s(&session, 0), vec!["bd", "sd"]);
+    assert_eq!(cycle_s(&session, 1), vec!["sd", "bd"]);
+    assert_eq!(cycle_s(&session, 2), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").iter(4)");
+    assert_updated_empty_diag(&res, "iter(4)");
+    assert_eq!(cycle_s(&session, 1), vec!["bd", "sd", "bd"]);
+    assert_begins(
+        &cycle_begins(&session, 1),
+        &[1.0, 1.25, 1.75],
+        "iter(4) cycle 1",
+    );
+
+    for script in ["d1: s(\"bd sd\").iter(xx)", "d1: s(\"bd sd\").iterBack(xx)"] {
+        let (session, res) = eval(script);
+        assert_updated_empty_diag(&res, script);
+        assert_eq!(cycle_s(&session, 0), vec!["bd", "sd"], "{script}");
+        assert_eq!(cycle_s(&session, 1), vec!["bd", "sd"], "{script}");
+    }
+    // A valid zero is not the invalid fallback: core iter/iterBack
+    // silence the pattern for n <= 0.
+    for script in ["d1: s(\"bd sd\").iter(0)", "d1: s(\"bd sd\").iterBack(0)"] {
+        let (session, res) = eval(script);
+        assert_updated_empty_diag(&res, script);
+        assert!(cycle_s(&session, 0).is_empty(), "{script}");
+    }
+
+    // iterBack(2) coincides with iter(2) (half-cycle), but iterBack(4)
+    // rotates the other way: cycle 1 is sd/bd/sd where iter(4) is
+    // bd/sd/bd at the same onsets.
+    let (session, res) = eval("d1: s(\"bd sd\").iterBack(2)");
+    assert_updated_empty_diag(&res, "iterBack valid");
+    assert_eq!(cycle_s(&session, 0), vec!["bd", "sd"]);
+    assert_eq!(cycle_s(&session, 1), vec!["sd", "bd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").iterBack(4)");
+    assert_updated_empty_diag(&res, "iterBack(4)");
+    assert_eq!(cycle_s(&session, 1), vec!["sd", "bd", "sd"]);
+    assert_begins(
+        &cycle_begins(&session, 1),
+        &[1.0, 1.25, 1.75],
+        "iterBack(4) cycle 1",
+    );
+
+    // segment(n) samples the pattern at the midpoint of each of n
+    // subdivisions: segment(2) over four sounds lands on sd and cp.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").segment(2)");
+    assert_updated_empty_diag(&res, "segment valid");
+    assert_eq!(c0_s(&session), vec!["sd", "cp"]);
+    assert_begins(&begins_c0(&session), &[0.0, 0.5], "segment(2)");
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").segment(4)");
+    assert_updated_empty_diag(&res, "segment(4)");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").segment(xx)");
+    assert_updated_empty_diag(&res, "segment invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").segment(0)");
+    assert_updated_empty_diag(&res, "segment(0)");
+    assert!(c0_s(&session).is_empty());
+}
+
+#[test]
+fn cov_linger_swing_and_ply() {
+    // transpiler.rs 473: linger(f) loops the first fraction of the
+    // cycle: linger(0.5) repeats bd/sd twice, linger(0.25) repeats bd.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").linger(0.5)");
+    assert_updated_empty_diag(&res, "linger valid");
+    assert_eq!(cycle_s(&session, 0), vec!["bd", "sd", "bd", "sd"]);
+    assert_begins(
+        &cycle_begins(&session, 0),
+        &[0.0, 0.25, 0.5, 0.75],
+        "linger(0.5)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").linger(0.25)");
+    assert_updated_empty_diag(&res, "linger(0.25)");
+    assert_eq!(cycle_s(&session, 0), vec!["bd", "bd", "bd", "bd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").linger(xx)");
+    assert_updated_empty_diag(&res, "linger invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").linger(0)");
+    assert_updated_empty_diag(&res, "linger(0)");
+    assert!(cycle_s(&session, 0).is_empty());
+
+    // transpiler.rs 474: swing(n) is swing_by(1/3, n) -- odd
+    // subdivisions delayed by step * (1/3) / 2.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").swing(2)");
+    assert_updated_empty_diag(&res, "swing valid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+    assert_begins(
+        &begins_c0(&session),
+        &[0.0, 0.25, 7.0 / 12.0, 5.0 / 6.0],
+        "swing(2)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").swing(4)");
+    assert_updated_empty_diag(&res, "swing(4)");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+    assert_begins(
+        &begins_c0(&session),
+        &[0.0, 7.0 / 24.0, 0.5, 19.0 / 24.0],
+        "swing(4)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd\").swing(xx)");
+    assert_updated_empty_diag(&res, "swing invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+    assert_begins(&begins_c0(&session), &[0.0, 0.5], "swing invalid");
+
+    // transpiler.rs 480: ply(n) repeats each event n times in place.
+    let (session, res) = eval("d1: s(\"bd sd\").ply(2)");
+    assert_updated_empty_diag(&res, "ply valid");
+    assert_eq!(c0_s(&session), vec!["bd", "bd", "sd", "sd"]);
+    assert_begins(&begins_c0(&session), &[0.0, 0.25, 0.5, 0.75], "ply(2)");
+
+    let (session, res) = eval("d1: s(\"bd sd\").ply(3)");
+    assert_updated_empty_diag(&res, "ply(3)");
+    assert_eq!(c0_s(&session), vec!["bd", "bd", "bd", "sd", "sd", "sd"]);
+    assert_begins(
+        &begins_c0(&session),
+        &[0.0, 1.0 / 6.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 5.0 / 6.0],
+        "ply(3)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd\").ply(xx)");
+    assert_updated_empty_diag(&res, "ply invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").ply(0)");
+    assert_updated_empty_diag(&res, "ply(0)");
+    assert!(c0_s(&session).is_empty());
+}
+
+#[test]
+fn cov_degrade_family_chain_arms() {
+    // transpiler.rs 601-603: direct .degrade()/.degradeBy(p)/
+    // .undegrade() chain arms (the every(n, degrade) named-transform
+    // route is covered in cov_named_transform_arms_via_every). The
+    // deterministic per-onset hash keeps hh/cp in cycle 0 at p=0.5.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").degrade()");
+    assert_updated_empty_diag(&res, "degrade valid");
+    assert_eq!(c0_s(&session), vec!["hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").degradeBy(0.5)");
+    assert_updated_empty_diag(&res, "degradeBy(0.5)");
+    assert_eq!(c0_s(&session), vec!["hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").degradeBy(0)");
+    assert_updated_empty_diag(&res, "degradeBy(0)");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").degradeBy(1)");
+    assert_updated_empty_diag(&res, "degradeBy(1)");
+    assert!(c0_s(&session).is_empty());
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").degradeBy(xx)");
+    assert_updated_empty_diag(&res, "degradeBy invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "hh", "cp"]);
+
+    // undegrade() keeps exactly the complement degrade() dropped.
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").undegrade()");
+    assert_updated_empty_diag(&res, "undegrade valid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+}
+
+#[test]
+fn cov_step_expand_pace_stepwise_chain_arms() {
+    // transpiler.rs 622-624: step(n) speeds the pattern to n steps per
+    // cycle relative to its intrinsic step count (2 for "bd sd").
+    let (session, res) = eval("d1: s(\"bd sd\").step(4)");
+    assert_updated_empty_diag(&res, "step valid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "bd", "sd"]);
+    assert_begins(&begins_c0(&session), &[0.0, 0.25, 0.5, 0.75], "step(4)");
+
+    let (session, res) = eval("d1: s(\"bd sd\").step(2)");
+    assert_updated_empty_diag(&res, "step(2)");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").step(1)");
+    assert_updated_empty_diag(&res, "step(1)");
+    assert_eq!(c0_s(&session), vec!["bd"]);
+    assert_eq!(cycle_s(&session, 1), vec!["sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").step(xx)");
+    assert_updated_empty_diag(&res, "step invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").step(0)");
+    assert_updated_empty_diag(&res, "step(0)");
+    assert!(c0_s(&session).is_empty());
+
+    // expand(f) is slow(f): expand(2) stretches each event over a
+    // whole cycle, expand(0.5) plays the sequence twice per cycle.
+    let (session, res) = eval("d1: s(\"bd sd\").expand(2)");
+    assert_updated_empty_diag(&res, "expand valid");
+    assert_eq!(c0_s(&session), vec!["bd"]);
+    assert_eq!(cycle_s(&session, 1), vec!["sd"]);
+    assert_eq!(cycle_s(&session, 2), vec!["bd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").expand(0.5)");
+    assert_updated_empty_diag(&res, "expand(0.5)");
+    assert_eq!(cycle_s(&session, 0), vec!["bd", "sd", "bd", "sd"]);
+    assert_begins(
+        &cycle_begins(&session, 0),
+        &[0.0, 0.25, 0.5, 0.75],
+        "expand(0.5)",
+    );
+
+    let (session, res) = eval("d1: s(\"bd sd\").expand(xx)");
+    assert_updated_empty_diag(&res, "expand invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    // pace(n) is step(n): pace(4) over two intrinsic steps doubles
+    // the rate; pace(2) over four intrinsic steps halves it.
+    let (session, res) = eval("d1: s(\"bd sd\").pace(4)");
+    assert_updated_empty_diag(&res, "pace valid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd", "bd", "sd"]);
+    assert_begins(&begins_c0(&session), &[0.0, 0.25, 0.5, 0.75], "pace(4)");
+
+    let (session, res) = eval("d1: s(\"bd sd hh cp\").pace(2)");
+    assert_updated_empty_diag(&res, "pace(2)");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+    assert_eq!(cycle_s(&session, 1), vec!["hh", "cp"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").pace(xx)");
+    assert_updated_empty_diag(&res, "pace invalid");
+    assert_eq!(c0_s(&session), vec!["bd", "sd"]);
+
+    let (session, res) = eval("d1: s(\"bd sd\").pace(0)");
+    assert_updated_empty_diag(&res, "pace(0)");
+    assert!(c0_s(&session).is_empty());
 }
 
 #[test]
