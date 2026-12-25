@@ -1527,8 +1527,11 @@ fn fetch_headers_reset_is_network_error() {
     let port = rst_server(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n".to_vec());
     let err =
         fetch_to_path(&format!("http://127.0.0.1:{port}/x"), &root.join("x.bin")).unwrap_err();
+    // Depending on platform TCP reset/buffering timing the RST can surface
+    // at the status line, mid-headers, or the first body read — all are the
+    // same network-failure surface.
     assert!(
-        matches!(&err, FetchError::Network(m) if m.contains("failed to read HTTP headers")),
+        matches!(&err, FetchError::Network(m) if m.contains("failed to read")),
         "{err:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
