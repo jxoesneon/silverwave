@@ -2,6 +2,7 @@
 //! (`EngineCompatibilityProfile` solving `PP-11`), and dual-timeframe query states (`PP-04`).
 
 use crate::rational::{Rational64, Time};
+use crate::signals::log2_f64;
 use crate::span::TimeSpan;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -86,6 +87,14 @@ impl NoteValue {
 /// Fast, dependency-free $2^x$ approximation accurate to $< 10^{-13}$ across musical pitch ranges.
 #[inline]
 pub fn exp2_f64(x: f64) -> f64 {
+    // Range guards: beyond these the result saturates (and the scaling
+    // exponent math below would overflow for saturated `k`).
+    if x >= 1024.0 {
+        return f64::INFINITY;
+    }
+    if x <= -1075.0 {
+        return 0.0;
+    }
     let ln2 = core::f64::consts::LN_2;
     let k = if x >= 0.0 {
         (x + 0.5) as i32
@@ -324,7 +333,7 @@ impl Value {
                     if b == 0.0 || !b.is_finite() {
                         Value::Float(0.0)
                     } else {
-                        Value::Float(a.rem_euclid(b))
+                        Value::Float(rem_euclid_f64(a, b))
                     }
                 }
                 _ => self.clone(),
@@ -333,7 +342,7 @@ impl Value {
     }
 
     /// Exponentiation (`pow`): integer `Int^Int` with a non-negative exponent
-    /// stays integral when it fits; everything else goes through `f64::powf`.
+    /// stays integral when it fits; everything else goes through [`pow_f64`].
     pub fn pow_numeric(&self, other: &Self) -> Self {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) if *b >= 0 => {
@@ -342,10 +351,10 @@ impl Value {
                 {
                     return Value::Int(v);
                 }
-                Value::Float((*a as f64).powf(*b as f64))
+                Value::Float(pow_f64(*a as f64, *b as f64))
             }
             _ => match (self.as_f64(), other.as_f64()) {
-                (Some(a), Some(b)) => Value::Float(a.powf(b)),
+                (Some(a), Some(b)) => Value::Float(pow_f64(a, b)),
                 _ => self.clone(),
             },
         }
@@ -592,6 +601,126 @@ pub fn clamp_f64(x: f64, min: f64, max: f64) -> f64 {
     }
 }
 
+/// Floor toward `-∞` without `std` (`f64::floor` is std-only, unavailable in
+/// `no_std`): truncating cast plus one step down when the truncated value
+/// overshoots. Non-finite input and magnitudes at/above $2^{63}$ (already
+/// integral) pass through unchanged.
+#[inline]
+pub fn floor_f64(x: f64) -> f64 {
+    if x.is_finite() && x.abs() < 9223372036854775808.0 {
+        let t = x as i64 as f64;
+        if t > x { t - 1.0 } else { t }
+    } else {
+        x
+    }
+}
+
+/// Ceiling toward `+∞` without `std`; see [`floor_f64`].
+#[inline]
+pub fn ceil_f64(x: f64) -> f64 {
+    -floor_f64(-x)
+}
+
+/// Round half away from zero without `std` (Rust `f64::round` semantics).
+#[inline]
+pub fn round_away_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        floor_f64(x + 0.5)
+    } else {
+        ceil_f64(x - 0.5)
+    }
+}
+
+/// Euclidean remainder without `std` (identical to `f64::rem_euclid`:
+/// `a % b`, lifted by `|b|` when negative); `NaN` when `b == 0.0`.
+#[inline]
+pub fn rem_euclid_f64(a: f64, b: f64) -> f64 {
+    let r = a % b;
+    if r < 0.0 { r + b.abs() } else { r }
+}
+
+/// Truncation toward zero without `std` (`f64::trunc` is std-only);
+/// non-finite input and magnitudes at/above $2^{63}$ pass through.
+#[inline]
+pub fn trunc_f64(x: f64) -> f64 {
+    if x.is_finite() && x.abs() < 9223372036854775808.0 {
+        x as i64 as f64
+    } else {
+        x
+    }
+}
+
+/// Fractional part without `std` (`x - trunc(x)`; `f64::fract` semantics,
+/// so infinities and `NaN` yield `NaN`).
+#[inline]
+pub fn fract_f64(x: f64) -> f64 {
+    x - trunc_f64(x)
+}
+
+/// Square root without `std` (`f64::sqrt` is std-only): `exp2(log2(x) / 2)`
+/// plus two Newton refinements, which lands exact results for perfect
+/// squares. Negative/`NaN` input is `NaN`; `0` and `+∞` pass through.
+#[inline]
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x > 0.0 && x.is_finite() {
+        let y0 = exp2_f64(log2_f64(x) * 0.5);
+        let y1 = (y0 + x / y0) * 0.5;
+        (y1 + x / y1) * 0.5
+    } else if x < 0.0 || x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
+/// Power without `std` (`f64::powf` is std-only): exact repeated squaring
+/// for integer exponents, `exp2(exp * log2(base))` otherwise. Mirrors
+/// `powf` edges: `x^0 == 1` (even `0^0`), `1^NaN == 1`, `0^negative == +∞`,
+/// negative base with non-integer exponent is `NaN`.
+pub fn pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 || base == 1.0 {
+        return 1.0;
+    }
+    if base == 0.0 {
+        return if exp > 0.0 { 0.0 } else { f64::INFINITY };
+    }
+    if base < 0.0 {
+        if floor_f64(exp) != exp {
+            return f64::NAN;
+        }
+        let magnitude = pow_pos_f64(-base, exp);
+        if (exp % 2.0).abs() == 1.0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    } else {
+        pow_pos_f64(base, exp)
+    }
+}
+
+/// Positive-base power core for [`pow_f64`]: repeated squaring for integer
+/// exponents in `u32` range, the `exp2`/`log2` path otherwise.
+fn pow_pos_f64(base: f64, exp: f64) -> f64 {
+    if floor_f64(exp) == exp && exp.abs() < 4294967296.0 {
+        let mut e = exp.abs() as u32;
+        let mut result = 1.0;
+        let mut b = base;
+        while e > 0 {
+            if e & 1 == 1 {
+                result *= b;
+            }
+            e >>= 1;
+            if e > 0 {
+                b *= b;
+            }
+        }
+        if exp < 0.0 { 1.0 / result } else { result }
+    } else {
+        exp2_f64(exp * log2_f64(base))
+    }
+}
+
 /// Greatest common divisor of two integers (signs ignored); `gcd_i64(0, 0) == 0`.
 pub fn gcd_i64(a: i64, b: i64) -> i64 {
     let mut x = a.unsigned_abs();
@@ -662,7 +791,7 @@ pub fn nan_fallback_value(v: &Value, fallback: &Value) -> Value {
 /// (`js_round(-1.5) == -1.0`), unlike Rust's round-half-away-from-zero.
 #[inline]
 pub fn js_round(x: f64) -> f64 {
-    (x + 0.5).floor()
+    floor_f64(x + 0.5)
 }
 
 /// Reference `isNote`: `^[a-gA-G][#bsf]*-?[0-9]*$` (octave optional).

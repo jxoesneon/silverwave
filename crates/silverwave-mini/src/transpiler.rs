@@ -737,7 +737,7 @@ fn apply_chain_method(pat: ControlPattern, name: &str, raw_arg: &str) -> Control
                 // Integral degrees are stored as Int so the `scale` arm's
                 // Int branch is reachable; downstream numeric decode
                 // (`as_f64`/`as_i64`) handles Int and Float identically.
-                let val = if v.fract() == 0.0
+                let val = if silverwave_core::fract_f64(v) == 0.0
                     && v >= i64::MIN as f64
                     && v < 9_223_372_036_854_775_808.0
                 {

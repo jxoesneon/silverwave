@@ -124,10 +124,30 @@ fn backends_are_send() {
     assert_send::<DaemonBackend>();
 }
 
+/// Serializes the tests that open a real output device, and skips the
+/// hardware paths under GitHub Actions: hosted runners expose no usable
+/// audio endpoint, and WASAPI/CoreAudio stream creation against the
+/// absent/virtual device can fault inside the host audio stack (observed
+/// as `STATUS_ACCESS_VIOLATION` on `windows-latest`). The pure validation
+/// arms (zero rate) run before this guard everywhere; device paths are
+/// exercised on any machine with a real endpoint.
+fn device_test_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        None
+    } else {
+        Some(guard)
+    }
+}
+
 #[test]
 fn live_audio_new_contract_ok_or_fast_err() {
     let err = LiveAudio::new(0).unwrap_err();
     assert!(!err.is_empty(), "zero-rate error must explain itself");
+    let Some(_device_guard) = device_test_guard() else {
+        return;
+    };
 
     match LiveAudio::new(48_000) {
         Ok(mut audio) => {
@@ -502,6 +522,9 @@ fn hap_ordinal_saturates_at_u16_max() {
 fn live_audio_zero_rate_and_huge_rate_contracts() {
     let err = LiveAudio::new(0).unwrap_err();
     assert!(err.contains("positive"), "zero-rate error: {err}");
+    let Some(_device_guard) = device_test_guard() else {
+        return;
+    };
     match LiveAudio::new(u32::MAX) {
         Ok(audio) => assert!(audio.sample_rate() > 0),
         Err(msg) => assert!(!msg.is_empty()),
@@ -514,6 +537,9 @@ fn live_audio_zero_rate_and_huge_rate_contracts() {
 
 #[test]
 fn live_audio_methods_probe_and_skip() {
+    let Some(_device_guard) = device_test_guard() else {
+        return;
+    };
     match LiveAudio::new(48_000) {
         Ok(mut audio) => {
             assert!(audio.is_active());
@@ -1161,6 +1187,9 @@ fn build_stream_for_format_i16_u16_and_unsupported_arms() {
     };
     use std::sync::atomic::AtomicU32;
 
+    let Some(_device_guard) = device_test_guard() else {
+        return;
+    };
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         return; // headless host: dispatcher arms need a real device

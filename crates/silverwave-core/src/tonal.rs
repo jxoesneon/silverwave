@@ -384,7 +384,7 @@ pub fn note_to_midi(name: &str) -> Option<f64> {
 /// The nearest integer MIDI note is used (ties round away from zero); the octave
 /// is `midi.div_euclid(12) - 1`, so negative MIDI values wrap correctly.
 pub fn midi_to_note_name(midi: f64) -> String {
-    let rounded = midi.round() as i32;
+    let rounded = crate::value::round_away_f64(midi) as i32;
     let pc = rounded.rem_euclid(12) as usize;
     let octave = rounded.div_euclid(12) - 1;
     alloc::format!("{}{}", SHARP_PC_NAMES[pc], octave)
@@ -400,7 +400,7 @@ pub fn note_to_chroma(name: &str) -> Option<usize> {
 /// Returns the pitch class (`0..12`) of a MIDI note number, using the nearest
 /// integer MIDI note (ties round away from zero).
 pub fn midi_to_chroma(midi: f64) -> usize {
-    (midi.round() as i32).rem_euclid(12) as usize
+    (crate::value::round_away_f64(midi) as i32).rem_euclid(12) as usize
 }
 
 /// Returns the sharp-spelled pitch-class name (no octave) for a pitch class,

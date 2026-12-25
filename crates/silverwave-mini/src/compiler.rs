@@ -640,7 +640,7 @@ fn mondo_markov<T: MiniTarget>(args: &[TPat<T>]) -> Pattern<T> {
         };
         weights.push(w);
     }
-    let n = (weights.len() as f64).sqrt() as usize;
+    let n = silverwave_core::sqrt_f64(weights.len() as f64) as usize;
     if n == 0 || n * n != weights.len() {
         return silence();
     }

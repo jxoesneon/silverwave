@@ -1840,13 +1840,13 @@ impl Pattern<f64> {
     /// Euclidean modulo by `other` hap-wise (`mod`): result in `[0, |b|)`;
     /// a zero divisor yields `0.0` (see `Value::mod_numeric`).
     pub fn mod_(&self, other: &Pattern<f64>) -> Pattern<f64> {
-        lift_a2_left(
-            self,
-            other,
-            |a, b| {
-                if *b == 0.0 { 0.0 } else { a.rem_euclid(*b) }
-            },
-        )
+        lift_a2_left(self, other, |a, b| {
+            if *b == 0.0 {
+                0.0
+            } else {
+                crate::value::rem_euclid_f64(*a, *b)
+            }
+        })
     }
     /// Euclidean modulo by a scalar.
     pub fn mod_scalar(&self, x: f64) -> Pattern<f64> {
@@ -1854,11 +1854,11 @@ impl Pattern<f64> {
     }
     /// Raises to `other` hap-wise (`pow`).
     pub fn pow(&self, other: &Pattern<f64>) -> Pattern<f64> {
-        lift_a2_left(self, other, |a, b| a.powf(*b))
+        lift_a2_left(self, other, |a, b| crate::value::pow_f64(*a, *b))
     }
     /// Raises every hap to a scalar power.
     pub fn pow_scalar(&self, x: f64) -> Pattern<f64> {
-        self.fmap(move |&v| v.powf(x))
+        self.fmap(move |&v| crate::value::pow_f64(v, x))
     }
 
     // Comparisons (`lt`/`gt`/`lte`/`gte`/`eq`/`ne`), `appLeft` alignment.
@@ -1918,12 +1918,12 @@ impl Pattern<f64> {
 
     /// Mathematical floor per hap.
     pub fn floor(&self) -> Pattern<f64> {
-        self.fmap(|&v| v.floor())
+        self.fmap(|&v| crate::value::floor_f64(v))
     }
 
     /// Mathematical ceiling per hap.
     pub fn ceil(&self) -> Pattern<f64> {
-        self.fmap(|&v| v.ceil())
+        self.fmap(|&v| crate::value::ceil_f64(v))
     }
 
     /// Base-2 logarithm per hap (`NaN` for non-positive values).

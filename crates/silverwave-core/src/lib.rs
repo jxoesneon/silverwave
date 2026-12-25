@@ -74,9 +74,10 @@ pub use tonal::{
 };
 pub use value::{
     ControlMap, EngineCompatibilityProfile, GlideCurve, LegatoGlideSpec, NoteValue, QueryContext,
-    State, Value, average_array, average_values, base64_to_unicode, clamp_f64, code2hash, exp2_f64,
-    gcd_i64, hash2code, is_fraction_value, is_note_str, is_note_with_octave_str, js_round, lcm_i64,
-    list_range, nan_fallback_f64, nan_fallback_value, object_map, pairs_list, parse_numeral_str,
-    parse_numeral_value, split_at_list, split_at_value, unicode_to_base64, union_with_obj,
-    uniq_sort_r_vec, uniq_sort_vec, uniq_vec,
+    State, Value, average_array, average_values, base64_to_unicode, ceil_f64, clamp_f64, code2hash,
+    exp2_f64, floor_f64, fract_f64, gcd_i64, hash2code, is_fraction_value, is_note_str,
+    is_note_with_octave_str, js_round, lcm_i64, list_range, nan_fallback_f64, nan_fallback_value,
+    object_map, pairs_list, parse_numeral_str, parse_numeral_value, pow_f64, rem_euclid_f64,
+    round_away_f64, split_at_list, split_at_value, sqrt_f64, trunc_f64, unicode_to_base64,
+    union_with_obj, uniq_sort_r_vec, uniq_sort_vec, uniq_vec,
 };
