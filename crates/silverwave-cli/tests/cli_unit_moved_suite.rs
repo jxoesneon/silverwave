@@ -14,7 +14,7 @@ use silverwave_mcp::McpCliArgs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn unit_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -721,9 +721,23 @@ fn daemon_tcp_command_zero_timeout_is_error() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(stream);
+        // `connect_timeout(ZERO)` may fail before any connection is made
+        // (nonblocking connect + zero poll timeout), so `accept` must not
+        // block forever — poll with a deadline instead.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    drop(stream);
+                    return;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
         }
     });
     let err = daemon_tcp_command(addr, "STATUS", Duration::ZERO).unwrap_err();
